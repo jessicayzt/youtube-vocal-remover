@@ -75,7 +75,9 @@ function world(hash, before = '') {
 test('the hook installs a volume shadow and reports the user volume', () => {
   const w = world();
   w.cmd({ t: 'shadow' });
-  assert.deepEqual(w.lastVol(), { __vrx: true, t: 'vol', volume: 1, muted: false });
+  const first = w.lastVol();
+  assert.deepEqual({ t: first.t, volume: first.volume, muted: first.muted, takeover: first.takeover }, { t: 'vol', volume: 1, muted: false, takeover: false });
+  assert.equal(first.seq, 1, 'reports are numbered');
   w.run('__video.volume = 0.8'); // YouTube's volume slider
   assert.equal(w.realVolume(), 0.8, 'not taken over: the element follows the user');
   assert.equal(w.lastVol().volume, 0.8);
@@ -127,6 +129,79 @@ test('releasing takeover restores the page volume', () => {
   assert.equal(w.lastVol().volume, 0.6);
   w.run('__video.volume = 0.3');
   assert.equal(w.realVolume(), 0.3, 'and follows the user again');
+});
+
+// The engine opens its own gain only when the page says it is silent: opened when it asked, the
+// two were heard together for as long as the request took to arrive.
+test('the hook says when it has silenced the page, and when it has given the audio back', () => {
+  const w = world();
+  w.cmd({ t: 'shadow' });
+  assert.equal(w.lastVol().takeover, false);
+  w.cmd({ t: 'takeover', on: true });
+  assert.equal(w.realVolume(), 0);
+  assert.equal(w.lastVol().takeover, true, 'silenced: said so');
+  w.run('__video.volume = 0.5'); // the person moves the slider meanwhile
+  assert.equal(w.lastVol().takeover, true, 'still silenced');
+  w.cmd({ t: 'takeover', on: false });
+  assert.equal(w.lastVol().takeover, false, 'released: said so');
+});
+
+// On a busy page a message between the two script worlds can be a good part of a second in
+// coming. The command that silences the page and the report that it has been done also travel as
+// DOM events, which are handled inside the sender's own task.
+const DOM_EVENTS = `
+  globalThis.CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init ? init.detail : null; this.cancelable = !!(init && init.cancelable); } };
+  var __events = [];
+  document.dispatchEvent = (ev) => { let cancelled = false; ev.preventDefault = () => { cancelled = true; }; __events.push(ev.type); for (const f of (__docL[ev.type] || []).slice()) f(ev); return !cancelled; };
+  var __reports = [];
+  document.addEventListener('vrx-hook-report', (e) => __reports.push(JSON.parse(e.detail)));
+`;
+test('the takeover command taken as a DOM event is acted on at once, and reported the same way', () => {
+  const w = world('', DOM_EVENTS);
+  w.cmd({ t: 'shadow' });
+  w.run('__video.volume = 0.8');
+  const before = w.run('__posted.length');
+  const notCancelled = w.run(`document.dispatchEvent(new CustomEvent('vrx-hook-cmd', { detail: JSON.stringify({ __vrxCmd: true, t: 'takeover', on: true }), cancelable: true }))`);
+  assert.equal(notCancelled, false, 'the hook cancels the event: the sender knows not to send the message as well');
+  assert.equal(w.realVolume(), 0, 'silenced inside the dispatch');
+  const reports = JSON.parse(w.run('JSON.stringify(__reports)'));
+  const last = reports[reports.length - 1];
+  assert.equal(last.t, 'vol');
+  assert.equal(last.takeover, true, 'and the report was delivered inside it too');
+  assert.equal(last.__vrx, true);
+  const posted = JSON.parse(w.run('JSON.stringify(__posted.slice(' + before + ').filter((p) => p.t === "vol"))'));
+  assert.equal(posted.length, 1, 'the same report also goes as a message');
+  assert.equal(posted[0].seq, last.seq, 'under the same number, so the copy can be dropped');
+});
+
+test('a command that is not ours, or not a command, is left alone', () => {
+  const w = world('', DOM_EVENTS);
+  w.cmd({ t: 'shadow' });
+  assert.equal(w.run(`document.dispatchEvent(new CustomEvent('vrx-hook-cmd', { detail: 'not json', cancelable: true }))`), true);
+  assert.equal(w.run(`document.dispatchEvent(new CustomEvent('vrx-hook-cmd', { detail: JSON.stringify({ t: 'takeover', on: true }), cancelable: true }))`), true, 'no marker: not taken');
+  assert.equal(w.realVolume(), 1);
+});
+
+test('with no player element there is nothing to silence, and the hook says so', () => {
+  const w = world();
+  w.run('document.querySelector = () => null');
+  w.cmd({ t: 'takeover', on: true });
+  const states = JSON.parse(w.run('JSON.stringify(__posted.filter((p) => p.t === "takeover-state"))'));
+  assert.deepEqual(states.map((m) => m.on), [false], 'the engine is not left believing the page is silent');
+  assert.equal(w.lastVol(), null);
+});
+
+test('the shadow moved to another element while we hold the audio silences that one too', () => {
+  const w = world();
+  w.cmd({ t: 'shadow' });
+  w.run('__video.volume = 0.6');
+  w.cmd({ t: 'takeover', on: true });
+  w.run('var __b = new HTMLMediaElement(); __b._v = 0.9; document.querySelector = () => __b;'); // the player moves to its other element
+  w.cmd({ t: 'shadow' });
+  assert.equal(w.run('__b._v'), 0, 'the new element is silent');
+  assert.equal(w.run('__video._v'), 0.6, 'the old one has its volume back');
+  assert.equal(w.lastVol().takeover, true);
+  assert.equal(w.lastVol().volume, 0.9, "and the volume reported is the new element's own");
 });
 
 // Cross-world invariant that cannot be simulated here: content.js runs in the extension's

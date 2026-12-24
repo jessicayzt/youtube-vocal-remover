@@ -153,15 +153,21 @@ export class Player {
     if (this.node) this.node.port.postMessage({ type: 'clear' });
   }
 
-  /** wall: Date.now() at which mediaTime was current in the page. */
-  sync(session, { mediaTime, wall, rate, playing }) {
+  /**
+   * wall: Date.now() at which mediaTime was current in the page. reason: what made the page report.
+   * The periodic reports ('timeupdate', 'tick') are measurements of a clock that has not moved,
+   * and the playback thread weighs several of them before it believes one; anything else is the
+   * player saying that it moved (play, pause, seek, speed), which is followed at once.
+   */
+  sync(session, { mediaTime, wall, rate, playing, reason }) {
     if (!this.ready || this.bound !== session) return;
     const ctxTime = heardCtxTime({
       ts: typeof this.ctx.getOutputTimestamp === 'function' ? this.ctx.getOutputTimestamp() : null,
       perfNow: performance.now(), currentTime: this.ctx.currentTime,
       latency: (this.ctx.baseLatency || 0) + (this.ctx.outputLatency || 0), ageMs: Date.now() - wall,
     });
-    this.node.port.postMessage({ type: 'sync', mediaTime, ctxTime, rate, playing });
+    const soft = reason === 'timeupdate' || reason === 'tick';
+    this.node.port.postMessage({ type: 'sync', mediaTime, ctxTime, rate, playing, soft });
   }
 
   /** Copy PCM into the playback thread when it cannot see the shared stores. */

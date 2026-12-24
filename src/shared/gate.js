@@ -40,11 +40,24 @@
   }
 
   /**
-   * Which side went quiet: the audio we read from the stores, or something after the mix.
-   * The worklet reports both peaks precisely so these can be told apart.
+   * Which side went quiet. The worklet reports the peak it read and the peak it emitted, with
+   * the gain it was asked for, so these can be told apart:
+   *   source     the audio read from the stores is itself silent
+   *   by-volume  it is not, and the gain the person set is what makes the output this quiet: a
+   *              soft passage with the player's volume low, or the player muted. Nothing is
+   *              wrong. The page's own audio would be just as quiet, and handed the audio it
+   *              went on playing for ten seconds: unmuted within them, the person got the
+   *              original, vocals and all.
+   *   after-mix  it is not, and the gain does not explain it: the output is being silenced
+   *              somewhere it should not be (a start/stop envelope that never opened counts).
+   * This is only asked while the engine holds the audio and the page has confirmed it, when the
+   * gain is the person's own volume (see Session.playbackParams).
    */
   function silenceCause(info) {
-    return info && info.srcPeak >= SILENT_PEAK ? 'after-mix' : 'source';
+    if (!info || !(info.srcPeak >= SILENT_PEAK)) return 'source';
+    const gain = Number.isFinite(info.gain) ? info.gain : 1;
+    if (info.srcPeak * gain < SILENT_PEAK) return 'by-volume';
+    return 'after-mix';
   }
 
   /**

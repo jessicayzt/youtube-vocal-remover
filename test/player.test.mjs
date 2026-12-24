@@ -46,6 +46,18 @@ test('the separation worker checks both passes and the audio before storing a ch
   assert.match(w, /Atomics\.store\(instReady, b, 1\)/);
 });
 
+test('the separation worker says when it is at work again after waiting, and announces the backend before its first inference', () => {
+  const w = readFileSync(new URL('../src/offscreen/separator-worker.js', import.meta.url), 'utf8');
+  // waiting -> running: the stall watchdog only watches a job that says it is running
+  assert.match(w, /if \(waiting\) \{ waiting = false; post\(\{ type: 'running', jobId: j\.id \}\); \}/);
+  // the self-check is the backend's first inference: it says so before it starts (the scheduler then allows it the
+  // first chunk's time), and the backend is announced only once it has passed
+  assert.match(w, /if \(!entry\.probed\) \{ post\(\{ type: 'probing', jobId: j\.id \}\); await probeBackend\(entry, grid, stft\); entry\.probed = true; \}/);
+  assert.ok(w.indexOf('await probeBackend(entry, grid, stft)') < w.indexOf("post({ type: 'backend'"), 'backend announced after the self-check');
+  // a job for a video in the background gives way after every chunk
+  assert.match(w, /j\.yield \|\| \(j\.playing && aheadSeconds\(\) >= PACE_AHEAD_SECONDS\)/);
+});
+
 // An audio output whose start-up never settles (a resume() or module load hanging on a machine
 // short of memory) left the original playing under a green bar for good: nothing retried it.
 test('a start-up that hangs is replaced, and the abandoned one cannot take over when it finally finishes', async () => {

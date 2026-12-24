@@ -343,3 +343,57 @@ test('a stream whose duration is merely close is still this video', () => {
   const store2 = new SegmentStore({ quarantineMs: 0 });
   assert.equal(store2.ingest({ key: 'a', source: 'main', mime: 'audio/webm', bytes: fixture, expectedDuration: 349, msDuration: 15 }), 0, 'rejected');
 });
+
+// A stream pauses wherever the helper's player stops to seek ahead, and wherever processing has
+// caught up with playback. The gap then sat at the rounded end of the last segment, which that
+// segment still "contained" by a fraction of a sample: it was decoded again for nothing, the one
+// sample was marked decoded unwritten, and the next window began a sample late.
+test('a stream that pauses and carries on leaves no sample unwritten', async () => {
+  const init = units.find((u) => u.kind === 'init');
+  const media = units.filter((u) => u.kind === 'media');
+  for (const pauseAfter of [3, 5, 7]) {
+    const store = new SegmentStore({ quarantineMs: 0 });
+    const buffers = new TrackBuffers(Math.round(DURATION * SR));
+    const decoder = new IncrementalDecoder(store, buffers, () => {});
+    const ingest = (u) => store.ingest({ key: 'A', source: 'main', mime: 'audio/webm', bytes: u.bytes, expectedDuration: DURATION });
+    ingest(init);
+    for (const u of media.slice(0, pauseAfter)) ingest(u);
+    store.streams.get('A').lastAppendAt = Date.now() - 5000; // the stream has gone quiet
+    decoder.pump(); await settle(decoder);
+    const calls = decodeCalls.length;
+    decoder.pump(); await settle(decoder);
+    assert.equal(decodeCalls.length, calls, 'nothing is decoded a second time while waiting for more');
+    for (const u of media.slice(pauseAfter)) ingest(u);
+    store.streams.get('A').lastAppendAt = Date.now() - 5000;
+    decoder.finish(); await settle(decoder);
+    assert.ok(decoder.isComplete(), 'complete: ' + JSON.stringify(decoder.decodedSamples));
+    const audioEnd = Math.round(media.at(-1).info.end * SR);
+    const bad = [];
+    for (let x = 0; x < audioEnd; x++) if (Math.abs(buffers.mixL[x] / INT16_SCALE - Math.sin(2 * Math.PI * 440 * (x / SR))) > 0.02) bad.push(x);
+    assert.deepEqual(bad, [], `no sample is missing or misplaced (pause after cluster ${pauseAfter})`);
+  }
+});
+
+// The helper says it has ended within moments of its last append, while that append is still held
+// back by the quarantine. The tail was then "missing", and a missing tail of under a second and a
+// half is silenced: delivered audio stored as silence, and the track declared complete.
+test('the last segment, delivered just before the helper says it has ended, is decoded and not silenced', async () => {
+  const init = units.find((u) => u.kind === 'init');
+  const media = units.filter((u) => u.kind === 'media');
+  const store = new SegmentStore({ quarantineMs: 300 });
+  const buffers = new TrackBuffers(Math.round(DURATION * SR));
+  const decoder = new IncrementalDecoder(store, buffers, () => {});
+  const ingest = (u) => store.ingest({ key: 'A', source: 'embed', mime: 'audio/webm', bytes: u.bytes, expectedDuration: DURATION });
+  ingest(init);
+  for (const u of media.slice(0, -1)) ingest(u);
+  await sleep(350); // those are out of quarantine
+  decoder.pump(); await settle(decoder);
+  ingest(media.at(-1)); // the tail arrives ...
+  decoder.finish(); await settle(decoder); // ... and "ended" right behind it
+  assert.ok(!decoder.isComplete(), 'not declared complete with the tail still held back');
+  await sleep(2100); await settle(decoder);
+  assert.ok(decoder.isComplete(), 'complete once it is released: ' + JSON.stringify(decoder.decodedSamples));
+  const from = Math.round(media.at(-1).info.start * SR) + 400, to = Math.round(media.at(-1).info.end * SR) - 10;
+  const { maxErr, checked } = checkSamples(buffers, [[from, to]]);
+  assert.ok(checked > 50 && maxErr < 0.02, `the tail holds its audio, not silence (error ${maxErr} over ${checked} samples)`);
+});

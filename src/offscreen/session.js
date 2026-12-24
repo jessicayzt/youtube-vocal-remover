@@ -20,8 +20,11 @@ const b64 = globalThis.VRX.b64;
  * v6: instrumentals were saved with the ready bitmap copied after the samples, so blocks finished
  * during the copy were saved ready and empty; and a backend failing without an error had its
  * empty or recycled output stored as finished. Either plays as silence under a green bar.
+ * v7: the decoder could leave one sample at the end of a decode run unwritten, and the last
+ * second of a track silent, both marked decoded; the instrumental made from such a mixture
+ * carries the tick or the cut for good.
  */
-export const CACHE_VERSION = 'v6';
+export const CACHE_VERSION = 'v7';
 const STATE_INTERVAL_MS = 250;
 const PERSIST_INTERVAL_MS = 180000; // a persist copies the whole track: for an hour of audio, well over a gigabyte
 const QUALITY = {
@@ -39,8 +42,10 @@ function withTimeout(promise, ms) {
 const OUTPUT_STALL_MS = 1500;          // playing, holding the page audio, no report from the playback thread for this long: it is not rendering
 const CLOCK_TOLERANCE_S = 1.5;         // the playback thread reads ahead of the video by its output latency, never by this much
 const FAILED_MIN_AUDIBLE_BLOCKS = 22;  // about 0.5 s of exactly-zero instrumental under an audible mixture
-const FAILED_MIN_BLIND_BLOCKS = 130;   // about 3 s of exactly-zero instrumental with no mixture to compare it with
 const AUDIBLE_MIX_PEAK = 22;           // about -60 dBFS in the Int16 stores
+const SILENT_LOOKAHEAD_S = 0.75;       // sound this close ahead ends a hand-back made because the track is silent
+const TAKEOVER_RESEND_MS = 1000;       // a page that is not in the state it was told is told again, this often at most
+const SYNC_JUMP_S = 1;                 // a position this far from where the last report put it is a seek (or a loop)
 const BLOB_SLICE = 1 << 20;            // samples copied at a time when a store is saved
 
 /** A copy of a ready bitmap read with atomic loads: every block it shows ready has its samples in place. */
@@ -106,6 +111,17 @@ export class Session {
     this.mainAd = false; this.switching = false;
     this.takeoverSince = 0; this.playingSince = 0; this.stallSeenAt = 0; this.clockMisses = 0; this.reprocessCount = 0;
     this.outputFor = null; // { modelId, quality } of the instrumental in the stores, once known
+    // What the page says it has done about its own audio: true once it has silenced itself for us.
+    // The worklet is audible only then, so the two are never heard together while a message is on
+    // its way or the page is busy.
+    this.pageTakeover = false; this.takeoverSentAt = 0;
+    this.silentHold = false;   // handed back because the track itself is silent here; ends when sound comes up
+    this.handBackKind = null;  // 'content' (about this place in the track) or 'output' (about the audio path)
+    this.zeroState = null;     // per block: 1 = exact silence sent back to be processed again, 2 = it came back the same
+    this.instGen = 0;          // bumps when the instrumental stores are emptied: a cache load from before is discarded
+    this.dropped = false;      // the engine has let this session go: no jobs, no messages, nothing more of it is played
+    this.cacheEpoch = engine.cache ? engine.cache.epoch : undefined; // saves made for a cache since cleared are refused
+    this.lastSnaps = null; this.snapTimes = [];
   }
 
   get instKey() { return `${CACHE_VERSION}|${this.videoId}|${this.settings.modelId}|${this.settings.quality}`; }
@@ -113,7 +129,9 @@ export class Session {
   /** The cache key of what the instrumental stores actually hold (they lag the settings during a switch). */
   get outputKey() { const o = this.outputFor || this.settings; return `${CACHE_VERSION}|${this.videoId}|${o.modelId}|${o.quality}`; }
   get complete() { return this.buffers.countReady(this.buffers.instReady) === this.buffers.numBlocks; }
-  get needsProcessing() { return this.settings.enabled && !this.complete && !this.error && !this.switching; }
+  get needsProcessing() { return !this.dropped && this.settings.enabled && !this.complete && !this.error && !this.switching; }
+  /** Is a page attached and playing this video right now? Such a session keeps the audio output. */
+  get playingLive() { return !this.dropped && !!this.controller && !!this.lastSync && !!this.lastSync.playing; }
 
   send(msg) { if (this.controller) { try { this.controller.postMessage(msg); } catch (e) { /* port gone */ } } }
 
@@ -126,13 +144,31 @@ export class Session {
    * of the same audio a few milliseconds apart, which the ear hears as detuned.
    */
   playbackParams() {
-    return { vocalLevel: this.settings.vocalLevel, semitones: this.settings.semitones, gain: this.muted || !this.takeover ? 0 : this.volume };
+    // ... and only once the page has confirmed that it is silent: the request takes a moment to
+    // reach it (longer while it is busy loading), and until then both would be heard.
+    const audible = this.takeover && this.pageTakeover && !this.muted;
+    return { vocalLevel: this.settings.vocalLevel, semitones: this.settings.semitones, gain: audible ? this.volume : 0 };
   }
 
   // ------------------------------------------------------------------ controller lifecycle
   async attachController(port, hello, playerError = null) {
+    // Let go (the cache was cleared) between this page's hello and now: it starts over with a
+    // new session, as the pages that were attached at that moment were told to. Left to attach
+    // here, it would wait for a plan that never comes.
+    if (this.dropped) { try { port.postMessage({ type: 'cache-cleared' }); } catch (e) { /* that page is gone */ } return; }
+    const displaced = this.controller && this.controller !== port ? this.controller : null;
     this.controller = port;
+    // One page drives a video. A second tab on the same video takes it over, and the first is told
+    // so, instead of both steering one playback clock (and the first one's panel freezing).
+    if (displaced) { try { displaced.postMessage({ type: 'displaced' }); } catch (e) { /* that page is gone */ } }
     this.lastUsed = Date.now();
+    // A page that has just attached plays its own audio and has reported nothing yet. Whatever
+    // this session held for the page before it -- that it had the audio, where the video was, a
+    // hand-back still running -- is not true of this one. Kept, "we have the audio" was never
+    // sent again, and the new page played the original on top of ours.
+    this.takeover = false; this.pageTakeover = false; this.takeoverSince = 0;
+    this.lastSync = null;
+    this.silentSince = 0; this.silenceUntil = 0; this.silentHold = false; this.silentReason = null; this.handBackKind = null;
     const prevSettings = this.settings;
     if (hello.settings) this.settings = { ...this.settings, ...hello.settings };
     if (hello.title) this.title = hello.title;
@@ -141,10 +177,17 @@ export class Session {
     // and the output is retried while the video plays. Until then the original plays, and the
     // panel says why.
     this.outputError = playerError;
-    if (!this.cacheLoaded) this.cacheLoaded = this.loadFromCache();
+    if (!this.cacheLoaded) {
+      // The stores are empty, so they hold "the output of these settings" from this moment, not
+      // from when the cache has answered: a model changed while a slow cache was still loading
+      // went unnoticed, and the running job's output was filed under the new model's name.
+      this.outputFor = { modelId: this.settings.modelId, quality: this.settings.quality };
+      this.cacheLoaded = this.loadFromCache();
+    }
     // a cache that does not answer must not hold the session hostage: go ahead without it
     await withTimeout(this.cacheLoaded, 20000);
     if (this.controller !== port) return;
+    if (this.dropped) { try { port.postMessage({ type: 'cache-cleared' }); } catch (e) { /* that page is gone */ } return; }
     // The settings the page brings are a settings change like any other. This session may have
     // lived on in the engine since its last controller (the engine keeps a few), with the transpose
     // or model changed from elsewhere meanwhile: merged silently, the worklet kept transposing by
@@ -153,7 +196,10 @@ export class Session {
     this.settingsChanged(prevSettings);
     // whatever goes wrong below, the controller must hear 'plan' (it holds captured audio until it
     // does) and the status timer must run (or the panel stays on "Starting…" with no way to tell)
-    try { this.engine.setActive(this); } catch (e) { console.error('[VocalRemover] could not activate the session', e); }
+    // The audio output goes to this session unless another tab is playing through it right now:
+    // a tab that merely opened (or sat paused past its start-up wait) took the output away from
+    // the one being listened to.
+    try { const cur = this.engine.active; if (!cur || cur === this || !cur.playingLive) this.engine.setActive(this); } catch (e) { console.error('[VocalRemover] could not activate the session', e); }
     const needCapture = !this.decoder.isComplete();
     this.send({ type: 'plan', needCapture });
     try {
@@ -168,6 +214,7 @@ export class Session {
     if (port && this.controller !== port) return;
     this.controller = null;
     this.setTakeover(false);
+    this.pageTakeover = false;
     this.stopPlayback();
     this.stopTimers();
     this.sendPriority(false); // nobody is listening: no need to go easy on the GPU
@@ -182,7 +229,7 @@ export class Session {
    */
   stopPlayback() {
     if (!this.lastSync || !this.lastSync.playing) return;
-    const stopped = { ...this.lastSync, mediaTime: this.currentPosition(), wall: Date.now(), playing: false };
+    const stopped = { ...this.lastSync, mediaTime: this.currentPosition(), wall: Date.now(), playing: false, reason: 'stop' };
     this.lastSync = stopped;
     if (this.engine.active === this) this.engine.player.sync(this, stopped);
   }
@@ -209,24 +256,35 @@ export class Session {
   }
 
   // ------------------------------------------------------------------ messages
-  onControllerMessage(m) {
+  /**
+   * `port` is the port the message came in on. Only the page that currently drives this video
+   * is listened to: a tab that connected earlier (the same video open twice, a page being left)
+   * went on steering the playback clock, and its goodbye detached the tab that had taken over.
+   */
+  onControllerMessage(m, port) {
+    if (this.dropped || (port && port !== this.controller)) return;
     this.lastUsed = Date.now();
     switch (m.type) {
       case 'settings': this.applySettings(m.settings); break;
       case 'sync': this.onSync(m); break;
-      case 'vol': this.volume = Number.isFinite(m.volume) ? m.volume : 1; this.muted = !!m.muted; this.pushParams(); break;
+      case 'vol':
+        this.volume = Number.isFinite(m.volume) ? m.volume : 1; this.muted = !!m.muted;
+        if (typeof m.takeover === 'boolean') this.pageTakeover = m.takeover; // sent the moment the page has silenced (or released) itself
+        this.pushParams();
+        break;
       case 'seg': this.ingestSegment('main:' + m.key, 'main', m); break;
       case 'sb-reset': case 'discontinuity': this.store.reset('main:' + m.key); break;
       case 'embed-started': this.embed.active = true; this.embed.failed = false; this.embed.kind = m.kind || 'iframe'; this.embed.lastProgress = Date.now(); this.broadcastState(true); break;
       case 'embed-failed': this.embed.active = false; this.embed.failed = true; this.embed.reason = m.reason || null; console.debug('[VocalRemover] background fetch unavailable:', this.embed.reason); this.broadcastState(true); break;
       case 'throttle': this.forwardToCapture({ type: 'throttle', on: !!m.on }); break;
-      case 'clear-cache': this.engine.cache.clear(); break;
-      case 'bye': this.detachController(this.controller); break;
+      case 'clear-cache': if (typeof this.engine.clearCache === 'function') this.engine.clearCache(); else this.engine.cache.clear(); break;
+      case 'bye': this.detachController(port || this.controller); break;
       default: break;
     }
   }
 
   onCaptureMessage(port, m) {
+    if (this.dropped) return;
     const info = this.capturePorts.get(port);
     const prefix = info ? info.id : 'embed';
     switch (m.type) {
@@ -251,7 +309,7 @@ export class Session {
   }
 
   ingestSegment(key, source, m) {
-    if (this.decoder.isComplete()) return;
+    if (this.dropped || this.decoder.isComplete()) return;
     let bytes;
     try { bytes = b64.decode(m.b64); } catch (e) { return; }
     const accepted = this.store.ingest({ key, source, mime: m.mime, bytes, tsOffset: m.tsOffset || 0, ad: !!m.ad, expectedDuration: this.duration, msDuration: m.msDuration });
@@ -269,6 +327,10 @@ export class Session {
       this.send({ type: 'capture-complete' });
       this.forwardToCapture({ type: 'done' });
       this.embed.active = false;
+      // An instrumental restored without its mixture could not be judged until now: with the
+      // mixture in, exact silence under audible audio shows, and is processed again.
+      const cleared = this.clearInstrumental(this.findFailedRuns());
+      if (cleared) { console.warn('[VocalRemover] with the audio fetched,', cleared, 'processed blocks turn out to be empty; they are processed again'); this.engine.separator.reprocess(this); }
     }
     if (this.lastSync) this.updateTakeover();
     this.ensureProcessing();
@@ -301,30 +363,57 @@ export class Session {
   onSync(m) {
     const prev = this.lastSync;
     this.lastSync = m;
-    if (m.playing && !(prev && prev.playing)) this.playingSince = Date.now();
+    const now = Date.now();
+    if (m.playing && !(prev && prev.playing)) this.playingSince = now;
     if (m.ad && !this.mainAd) this.store.onAdStart('main:'); // an ad began: take back what it may have appended unflagged
     this.mainAd = !!m.ad;
     if (!Number.isFinite(m.mediaTime)) return;
+    // what the page says its own audio is doing right now (see playbackParams)
+    const pageSays = typeof m.takeover === 'boolean' ? m.takeover : null;
+    if (pageSays !== null && pageSays !== this.pageTakeover) { this.pageTakeover = pageSays; this.pushParams(); }
+    // The video is not where the last report put it (a seek, a loop, a replay): what was decided
+    // about that place in the track does not hold for this one.
+    if (prev && Number.isFinite(prev.mediaTime)) {
+      const expected = prev.playing ? prev.mediaTime + Math.max(0, (m.wall - prev.wall) / 1000) * (prev.rate || 1) : prev.mediaTime;
+      if (Math.abs(m.mediaTime - expected) > SYNC_JUMP_S) this.onPositionJump();
+    }
     if (m.playing && this.settings.enabled) {
-      this.engine.setActive(this);
+      // What starts playing takes the audio output. What merely carries on playing does not take
+      // it back from a tab that started later: two tabs playing took it from each other on every
+      // position report, many times a second.
+      const cur = this.engine.active;
+      if (cur !== this && (!(prev && prev.playing) || !cur || !cur.playingLive)) this.engine.setActive(this);
       // a context Chrome suspended (output device change, idle policy) comes back on resume()
       if (!this.engine.player.running) this.engine.player.ensureRunning();
     }
     if (this.engine.active === this) this.engine.player.sync(this, m);
     const block = Math.floor((m.mediaTime * SAMPLE_RATE) / BLOCK_SIZE);
-    const now = Date.now();
     const playing = !!m.playing && !m.ad;
     if (this.lastPriorityBlock === null || Math.abs(block - this.lastPriorityBlock) > 200 || now - this.lastPriorityAt > 2000 || playing !== this.lastPacePlaying) {
       this.lastPriorityBlock = block; this.lastPriorityAt = now;
       this.sendPriority(playing);
     }
     this.updateTakeover();
+    // A page that is not in the state it was last told -- a message lost on the way, the player
+    // moved to another element and released the old one -- is told again.
+    if (pageSays !== null && pageSays !== this.takeover && now - this.takeoverSentAt > TAKEOVER_RESEND_MS) {
+      this.takeoverSentAt = now;
+      this.send({ type: 'takeover', on: this.takeover });
+    }
+  }
+
+  onPositionJump() {
+    this.silentSince = 0;
+    this.silentHold = false;
+    if (this.handBackKind === 'content') { this.silenceUntil = 0; this.silentReason = null; this.handBackKind = null; }
   }
 
   /** Where the listener is, and whether the video is playing (then the separator paces itself once it is well ahead). */
   sendPriority(playing) {
     this.lastPacePlaying = playing;
     this.engine.separator.priority(this, this.lastPriorityBlock, playing);
+    // a job running for another video goes easy while this one is being listened to
+    if (this.engine.active === this && typeof this.engine.separator.listening === 'function') this.engine.separator.listening();
   }
 
   currentPosition() {
@@ -339,11 +428,20 @@ export class Session {
     const m = this.lastSync;
     let want = false;
     const now = Date.now();
+    // Nobody to hold the audio for. This is reached from progress events too, which arrive
+    // whether a page is attached or not: decided without one, "we hold the audio" was recorded
+    // with no page to tell, the next page was never told, and it played on top of us.
+    if (!this.controller || this.dropped) { this.setTakeover(false); return; }
     if (now < this.silenceUntil) { this.setTakeover(false); return; }
+    if (this.silentHold) {
+      // the track is silent here and the page has its (silent) audio back, until sound comes up
+      if (m && !this.audibleAhead()) { this.setTakeover(false); return; }
+      this.silentHold = false;
+    }
     if (this.takeover && this.outputStalled(now)) {
       this.stallSeenAt = 0;
       const dead = !this.engine.player.rendering;
-      this.handBack(now, dead ? 'the audio output stopped; it is being restarted' : 'the playback thread stopped playing; it has been given the audio again', null);
+      this.handBack(now, dead ? 'the audio output stopped; it is being restarted' : 'the playback thread stopped playing; it has been given the audio again', null, 'output');
       if (dead) this.engine.player.restart('the render thread stopped');
       else { this.engine.player.rebind(this); this.resync(); }
       return;
@@ -359,10 +457,28 @@ export class Session {
   setTakeover(on) {
     if (this.takeover === on) return;
     this.takeover = on;
-    if (on) this.takeoverSince = Date.now();
+    this.takeoverSentAt = Date.now();
+    if (on) this.takeoverSince = this.takeoverSentAt;
     this.stallSeenAt = 0;
     this.send({ type: 'takeover', on });
     this.pushParams(); // the worklet is audible only while we hold the page's audio
+  }
+
+  /** Is there sound in the stores within the next moments of the video? (Nothing known there counts as yes: nothing to wait for.) */
+  audibleAhead() {
+    const b = this.buffers, pos = this.currentPosition();
+    const b0 = Math.max(0, Math.floor((pos * SAMPLE_RATE) / BLOCK_SIZE));
+    const b1 = Math.min(b.numBlocks - 1, Math.floor(((pos + SILENT_LOOKAHEAD_S) * SAMPLE_RATE) / BLOCK_SIZE));
+    const floor = globalThis.VRX.gate.SILENT_PEAK * INT16_SCALE;
+    let known = false;
+    for (let blk = b0; blk <= b1; blk++) {
+      const inst = b.instReady[blk] === 1, mix = b.mixReady[blk] === 1;
+      if (!inst && !mix) continue;
+      known = true;
+      if (inst && blockPeak(b.instL, b.instR, blk, b.totalSamples) >= floor) return true;
+      if (mix && blockPeak(b.mixL, b.mixR, blk, b.totalSamples) >= floor) return true;
+    }
+    return !known;
   }
 
   onDeactivated() { this.setTakeover(false); }
@@ -430,29 +546,36 @@ export class Session {
   onLevel(info) {
     this.output = info;
     this.stallSeenAt = 0;
+    this.noteSnaps(info);
     // The playback thread reports only while it plays. A report while the video is paused means a
     // pause that never reached it: it was playing on past the pause point into whatever was
     // decoded there -- snippets and fragments under a paused video. Tell it again.
     if (info.playing && this.lastSync && !this.lastSync.playing && this.engine.active === this) {
       console.warn('[VocalRemover] the playback thread was still playing with the video paused; pausing it');
-      this.engine.player.sync(this, { ...this.lastSync, mediaTime: this.currentPosition(), wall: Date.now(), playing: false });
+      this.engine.player.sync(this, { ...this.lastSync, mediaTime: this.currentPosition(), wall: Date.now(), playing: false, reason: 'stop' });
       this.silentSince = 0;
       return;
     }
     this.checkBufferVisibility(info);
     this.checkClock(info);
     const gate = globalThis.VRX.gate;
-    if (!gate.outputIsSilent(info, this.takeover)) {
+    // Silence counts only while we are the ones being heard: until the page has confirmed that
+    // it is silent, our gain is zero on purpose.
+    if (!gate.outputIsSilent(info, this.takeover && this.pageTakeover)) {
       if (info.outPeak >= gate.SILENT_PEAK) this.silentReason = null;
       this.silentSince = 0;
       return;
     }
+    // A soft passage with the player's volume low is quiet because the person made it so. Taken
+    // for a fault, it gave them ten seconds of the original, vocals and all, at the same volume.
+    const cause = gate.silenceCause(info);
+    if (cause === 'by-volume') { this.silentSince = 0; return; }
     const now = Date.now();
     if (!this.silentSince) { this.silentSince = now; return; }
     if (now - this.silentSince < 1500) return; // a real quiet passage is allowed
     this.silentSince = 0;
-    if (gate.silenceCause(info) === 'after-mix') {
-      this.handBack(now, `output was silenced after mixing (gain ${info.gain.toFixed(2)}, envelope ${info.envelope.toFixed(2)})`, info);
+    if (cause === 'after-mix') {
+      this.handBack(now, `output was silenced after mixing (gain ${info.gain.toFixed(2)}, envelope ${info.envelope.toFixed(2)})`, info, 'output');
       return;
     }
     // The playback thread read silence. First: did it read where the video is? A thread reading
@@ -462,7 +585,7 @@ export class Session {
     const at = Number.isFinite(info.mediaTime) ? info.mediaTime : pos;
     if (Math.abs(at - pos) > CLOCK_TOLERANCE_S) {
       this.resync();
-      this.handBack(now, `the playback clock was ${Math.abs(at - pos).toFixed(1)} s off the video; it has been re-synchronised`, info);
+      this.handBack(now, `the playback clock was ${Math.abs(at - pos).toFixed(1)} s off the video; it has been re-synchronised`, info, 'output');
       return;
     }
     // Then: what do the stores hold over the stretch that was silent?
@@ -473,10 +596,34 @@ export class Session {
       // an empty instrumental stored as finished (a failed inference, or a cache saved mid-write):
       // the original plays meanwhile, and every such stretch of the track is processed again
       this.repairInstrumental('the processed audio was empty', stats.blocks);
-      this.handBack(now, 'the processed audio for this part was empty; it is being processed again', info);
+      this.handBack(now, 'the processed audio for this part was empty; it is being processed again', info, 'content');
       return;
     }
-    this.handBack(now, 'the audio decoded for this part is itself silent', info);
+    // The track itself is silent here, and silence is what it should sound like. The page gets
+    // its audio back all the same: if the decoded audio were wrong about the silence, the
+    // original would be heard, which is what this check is for. But only for as long as the
+    // silence lasts. Held back for a fixed ten seconds, the page went on playing the original,
+    // vocals and all, long after the music had started again (a silent intro did this on every
+    // replay of a finished video).
+    this.silentHold = true;
+    this.silentReason = null;
+    this.setTakeover(false);
+    this.broadcastState(true);
+  }
+
+  /** The playback thread counts how often it had to move its clock while playing. Often means the page's clock is unsteady. */
+  noteSnaps(info) {
+    if (!Number.isFinite(info.snaps)) return;
+    const now = Date.now();
+    if (this.lastSnaps !== null && info.snaps > this.lastSnaps) {
+      for (let i = 0; i < Math.min(20, info.snaps - this.lastSnaps); i++) this.snapTimes.push(now);
+    }
+    this.lastSnaps = info.snaps;
+    while (this.snapTimes.length && now - this.snapTimes[0] > 60000) this.snapTimes.shift();
+    if (this.snapTimes.length >= 8 && now - (this.snapWarnedAt || 0) > 60000) {
+      this.snapWarnedAt = now;
+      console.warn('[VocalRemover] the playback clock was re-aligned with the video', this.snapTimes.length, 'times in the last minute');
+    }
   }
 
   /** The playback thread reports where it reads; persistently off the video, it is put back. */
@@ -494,12 +641,14 @@ export class Session {
   resync() {
     const m = this.lastSync;
     if (!m || this.engine.active !== this) return;
-    this.engine.player.sync(this, { ...m, mediaTime: this.currentPosition(), wall: Date.now() });
+    this.engine.player.sync(this, { ...m, mediaTime: this.currentPosition(), wall: Date.now(), reason: 'resync' });
   }
 
-  handBack(now, reason, info) {
+  /** kind: 'content' when the reason is about this place in the track (dropped again on a seek), 'output' when it is about the audio path. */
+  handBack(now, reason, info, kind = 'output') {
     this.silenceUntil = now + 10000;
     this.silentReason = reason;
+    this.handBackKind = kind;
     console.warn('[VocalRemover] handing audio back to the page:', reason, info || '');
     this.setTakeover(false);
     this.broadcastState(true);
@@ -532,37 +681,51 @@ export class Session {
       const ip = blockPeak(b.instL, b.instR, blk, b.totalSamples);
       if (mp > mixPeak) mixPeak = mp;
       if (ip > instPeak) instPeak = ip;
-      // exactly nothing where the mixture is audible, or where there is no mixture to tell
-      if (ip === 0 && (!b.mixReady[blk] || mp >= AUDIBLE_MIX_PEAK)) zeroSuspect++;
+      // exactly nothing where the mixture is audible
+      if (ip === 0 && this.suspectZero(blk)) zeroSuspect++;
     }
     return { mixPeak: mixPeak / INT16_SCALE, instPeak: instPeak / INT16_SCALE, green, zeroSuspect, blocks: [b0, b1] };
   }
 
   /**
-   * Green blocks whose instrumental is exactly nothing where it cannot be: under an audible
-   * mixture for half a second or more, or for three seconds with no mixture to compare. That is
-   * what a failed inference stored as finished looks like, and a cache saved mid-write.
+   * Is this processed block's exact silence something that cannot be right? Only where there is
+   * a mixture to compare it with, and that mixture is audible. Without one (an instrumental
+   * restored from the cache whose mixture has gone) a silent passage of the track looks the
+   * same as a failed inference, and taking it for one un-greened real silence, handed the audio
+   * back, and on the second such passage switched the whole engine to WebAssembly. It is judged
+   * once the mixture has been fetched again (see onDecodeProgress).
+   *
+   * And only once: silence that comes back the same from a second pass is what the model makes
+   * of this passage, not a failure. It is not sent back again.
    */
-  findFailedRuns() {
-    const b = this.buffers, nb = b.numBlocks, runs = [];
-    let start = -1, heard = 0;
-    const close = (end) => {
-      if (start >= 0 && (heard >= FAILED_MIN_AUDIBLE_BLOCKS || end - start + 1 >= FAILED_MIN_BLIND_BLOCKS)) runs.push([start, end]);
-      start = -1; heard = 0;
-    };
-    for (let blk = 0; blk < nb; blk++) {
-      let suspect = false, audible = false;
-      if (b.instReady[blk] === 1 && blockIsZero(b.instL, b.instR, blk, b.totalSamples)) {
-        if (!b.mixReady[blk]) suspect = true;
-        else if (blockPeak(b.mixL, b.mixR, blk, b.totalSamples) >= AUDIBLE_MIX_PEAK) { suspect = true; audible = true; }
-      }
-      if (!suspect) { close(blk - 1); continue; }
-      if (start < 0) start = blk;
-      if (audible) heard++;
+  suspectZero(blk) {
+    const b = this.buffers;
+    if (b.instReady[blk] !== 1) return false; // not processed (or being processed again)
+    const state = this.zeroState ? this.zeroState[blk] : 0;
+    if (!blockIsZero(b.instL, b.instR, blk, b.totalSamples)) { if (state) this.zeroState[blk] = 0; return false; }
+    if (state === 1) this.zeroState[blk] = 2;
+    if (state) return false;
+    return b.mixReady[blk] === 1 && blockPeak(b.mixL, b.mixR, blk, b.totalSamples) >= AUDIBLE_MIX_PEAK;
+  }
+
+  /** Runs of suspect blocks (see suspectZero) within [b0, b1], at least `min` blocks long. */
+  suspectRuns(b0, b1, min) {
+    const runs = [];
+    let start = -1;
+    for (let blk = b0; blk <= b1 + 1; blk++) {
+      if (blk <= b1 && this.suspectZero(blk)) { if (start < 0) start = blk; continue; }
+      if (start >= 0 && blk - start >= min) runs.push([start, blk - 1]);
+      start = -1;
     }
-    close(nb - 1);
     return runs;
   }
+
+  /**
+   * Green blocks whose instrumental is exactly nothing under an audible mixture, for half a
+   * second or more. That is what a failed inference stored as finished looks like, and a cache
+   * saved mid-write.
+   */
+  findFailedRuns() { return this.suspectRuns(0, this.buffers.numBlocks - 1, FAILED_MIN_AUDIBLE_BLOCKS); }
 
   /** Un-green these block runs: they are processed again (and fetched again where no mixture is held). */
   clearInstrumental(runs) {
@@ -570,7 +733,12 @@ export class Session {
     let n = 0;
     for (const [b0, b1] of runs) {
       for (let blk = b0; blk <= b1; blk++) {
-        if (Atomics.load(b.instReady, blk)) { Atomics.store(b.instReady, blk, 0); n++; }
+        if (Atomics.load(b.instReady, blk)) {
+          Atomics.store(b.instReady, blk, 0); n++;
+          // remembered: if it comes back the same, it is believed (see suspectZero)
+          if (!this.zeroState) this.zeroState = new Uint8Array(b.numBlocks);
+          this.zeroState[blk] = 1;
+        }
         if (this.pushedInst) this.pushedInst[blk] = 0;
       }
       if (this.pushMode) this.engine.player.dropBlocks({ kind: 'inst', start: b0, count: b1 - b0 + 1 });
@@ -589,7 +757,7 @@ export class Session {
     if (now - (this.lastReprocessAt || 0) < 5000) return 0;
     this.lastReprocessAt = now;
     let runs = this.findFailedRuns();
-    if (!runs.length && window) runs = [window]; // too short to show up as a run: at least what was just heard
+    if (!runs.length && window) runs = this.suspectRuns(window[0], window[1], 1); // too short to show up as a run: at least what was just heard
     const n = this.clearInstrumental(runs);
     if (!n) return 0;
     this.reprocessCount = (this.reprocessCount || 0) + 1;
@@ -619,6 +787,7 @@ export class Session {
       case 'backend': this.backend = m.backend === 'webgpu' ? 'WebGPU' : `WebAssembly · ${m.threads} thread${m.threads === 1 ? '' : 's'}`; this.jobState = 'running'; break;
       case 'progress': this.processedChunks = m.processedChunks; this.numChunks = m.numChunks; if (m.speed) this.speed = m.speed; this.dirtyInst = true; if (this.lastSync) this.updateTakeover(); break;
       case 'waiting': this.jobState = 'waiting'; break;
+      case 'running': this.jobState = 'running'; break; // at work again after waiting for audio
       case 'done': this.jobState = 'done'; this.dirtyInst = true; this.persist(); break;
       case 'cancelled': this.jobState = 'idle'; break;
       case 'error': this.jobState = 'error'; this.error = m.message; break;
@@ -633,10 +802,18 @@ export class Session {
     // Keeps the scheduler off this session until the stores are consistent again: a new job that
     // started before the clear below took the old model's blocks for done, and the old job's chunk
     // still in flight landed in the cleared store as if it were the new model's.
+    if (this.dropped) return;
     this.switching = true;
     try {
       await this.engine.separator.cancelAndWait(this);
+      // Let go meanwhile (the cache was cleared while the old job's last chunk was awaited):
+      // nothing is saved, loaded or started for it any more. Carried on, the load below came back
+      // without saying what the stores hold, the check after it saw the old settings still, and
+      // the switch began again -- for ever, zero-filling the track each round.
+      if (this.dropped) return;
       if (this.dirtyInst) await this.persistInst(`${CACHE_VERSION}|${this.videoId}|${prevSettings.modelId}|${prevSettings.quality}`);
+      this.instGen++; // a cache load still under way was for the output being cleared here
+      if (this.zeroState) this.zeroState.fill(0);
       this.buffers.instReady.fill(0);
       this.buffers.instL.fill(0); this.buffers.instR.fill(0);
       if (this.pushedInst) this.pushedInst.fill(0);
@@ -644,9 +821,11 @@ export class Session {
       this.dirtyInst = false; this.jobState = 'idle'; this.processedChunks = 0; this.speed = null; this.error = null;
       await this.loadInstFromCache();
     } finally { this.switching = false; }
-    // the settings moved on again while this switch ran: follow them
+    if (this.dropped) return;
+    // the settings moved on again while this switch ran: follow them (only if the load above did
+    // say what the stores hold now; one that was discarded leaves that to whoever discarded it)
     const out = this.outputFor;
-    if (out && (out.modelId !== this.settings.modelId || out.quality !== this.settings.quality)) return this.switchOutput(out);
+    if (out && out !== prevSettings && (out.modelId !== this.settings.modelId || out.quality !== this.settings.quality)) return this.switchOutput(out);
     this.ensureProcessing();
     this.broadcastState(true);
   }
@@ -654,8 +833,10 @@ export class Session {
   // ------------------------------------------------------------------ cache
   async loadFromCache() {
     const cache = this.engine.cache;
+    const gen = this.instGen;
     try {
       const mix = await cache.load(this.mixKey);
+      if (this.dropped) return;
       // a load that arrives late (the attach went ahead without it) must not overwrite what the
       // decoder has produced in the meantime
       if (mix && mix.totalSamples === this.totalSamples && this.decoder.decodedSamples.length === 0) {
@@ -667,31 +848,42 @@ export class Session {
         cache.touch(this.mixKey);
       }
     } catch (e) { console.warn('[VocalRemover] mix cache load failed', e); }
-    await this.loadInstFromCache();
+    // a model or quality switch made while the mixture was loading has loaded its own instrumental
+    if (gen === this.instGen) await this.loadInstFromCache();
   }
 
   async loadInstFromCache() {
     const want = { modelId: this.settings.modelId, quality: this.settings.quality };
     const key = this.instKey;
+    const gen = this.instGen;
     try {
       const inst = await this.engine.cache.load(key);
+      // the stores were emptied for other settings, or the session was let go, while this was
+      // loading: what arrived is not theirs
+      if (gen !== this.instGen || this.dropped) return;
       if (inst && inst.totalSamples === this.totalSamples) {
         // Merged block by block into what is not ready yet: a load that arrives late (the attach
         // went ahead without waiting for it) must not overwrite what a job has produced meanwhile.
         const b = this.buffers, L = new Int16Array(inst.instL), Rr = new Int16Array(inst.instR), ready = new Uint8Array(inst.instReady);
+        let merged = 0;
         for (let blk = 0; blk < b.numBlocks; blk++) {
           if (!ready[blk] || Atomics.load(b.instReady, blk)) continue;
           const s0 = blk * BLOCK_SIZE, e0 = Math.min(b.totalSamples, s0 + BLOCK_SIZE);
           b.instL.set(L.subarray(s0, e0), s0); b.instR.set(Rr.subarray(s0, e0), s0);
           Atomics.store(b.instReady, blk, 1);
+          merged++;
         }
         // an entry saved by an earlier version (or by a backend that failed without a word) can
         // hold empty stretches marked finished: those are processed again rather than trusted
         const cleared = this.clearInstrumental(this.findFailedRuns());
         if (cleared) console.warn('[VocalRemover] the cached instrumental had', cleared, 'blocks of empty output; they are processed again');
         this.fromCache = this.complete;
-        this.engine.cache.touch(this.instKey);
+        this.engine.cache.touch(key);
         if (this.engine.active === this) this.engine.player.bind(this);
+        // A job that started before this arrived (the attach did not wait for a slow cache) read
+        // the bitmap as it was then, and would process all that the cache has just supplied over
+        // again. It is ended; a new one, if anything is left to do, reads the bitmap as it is now.
+        if (merged && this.engine.separator.current === this) this.engine.separator.reprocess(this);
       } else this.fromCache = false;
     } catch (e) { console.warn('[VocalRemover] inst cache load failed', e); }
     this.outputFor = want;
@@ -709,11 +901,14 @@ export class Session {
 
   async _persistNow() {
     const b = this.buffers;
+    // The cache has been cleared since this session was made: nothing of it is to be saved. (The
+    // cache would refuse it anyway, but only after the whole track had been copied for it.)
+    if (this.engine.cache && this.engine.cache.epoch !== this.cacheEpoch) return;
     if (this.dirtyMix && b.countReady(b.mixReady) > 0) {
       this.dirtyMix = false;
       const mixReady = snapshotBitmap(b.mixReady); // before the samples, as in persistInst
       const mixL = blobOf(b.mixL), mixR = blobOf(b.mixR);
-      const ok = await this.engine.cache.save({ key: this.mixKey, videoId: this.videoId, kind: 'mix', title: this.title, duration: this.duration, totalSamples: this.totalSamples, sampleRate: SAMPLE_RATE, mixL, mixR, mixReady: blobOf(mixReady), bytes: this.totalSamples * 4 + b.numBlocks });
+      const ok = await this.engine.cache.save({ key: this.mixKey, videoId: this.videoId, kind: 'mix', title: this.title, duration: this.duration, totalSamples: this.totalSamples, sampleRate: SAMPLE_RATE, mixL, mixR, mixReady: blobOf(mixReady), bytes: this.totalSamples * 4 + b.numBlocks }, this.cacheEpoch);
       if (!ok) this.dirtyMix = true; // try again next time rather than forgetting the change
     }
     // never mid-switch (switchOutput files the old output itself), and under the key of what the
@@ -736,7 +931,20 @@ export class Session {
     const instL = blobOf(b.instL), instR = blobOf(b.instR);
     let ready = 0;
     for (let i = 0; i < instReady.length; i++) ready += instReady[i];
-    return this.engine.cache.save({ key, videoId: this.videoId, kind: 'inst', title: this.title, duration: this.duration, totalSamples: this.totalSamples, sampleRate: SAMPLE_RATE, instL, instR, instReady: blobOf(instReady), complete: ready === b.numBlocks, bytes: this.totalSamples * 4 + b.numBlocks });
+    return this.engine.cache.save({ key, videoId: this.videoId, kind: 'inst', title: this.title, duration: this.duration, totalSamples: this.totalSamples, sampleRate: SAMPLE_RATE, instL, instR, instReady: blobOf(instReady), complete: ready === b.numBlocks, bytes: this.totalSamples * 4 + b.numBlocks }, this.cacheEpoch);
+  }
+
+  /**
+   * The engine lets this session go (the cache was cleared, it was evicted, the video turned out
+   * to have another length): it stops playing and listening, and no job is started for it again.
+   * Saves it still makes are refused by the cache if the cache has been cleared since.
+   */
+  drop() {
+    if (this.dropped) return;
+    this.setTakeover(false); // the page, if one is attached, takes its audio back
+    this.stopPlayback();
+    this.stopTimers();
+    this.dropped = true;
   }
 
   // ------------------------------------------------------------------ status
@@ -791,6 +999,7 @@ export class Session {
         const why = p.error || this.outputError || (p.ctx ? 'it is ' + p.ctx.state : 'it has not started');
         detail = `Audio output is not working (${why}); trying to restart it. The original audio plays meanwhile.`;
       } else if (this.silentReason && Date.now() < this.silenceUntil) detail = `Playing the original audio: ${this.silentReason}.`;
+      else if (this.takeover && this.snapTimes.length >= 8) detail = `The video's clock is unsteady: the audio was re-aligned with it ${this.snapTimes.length} times in the last minute.`;
     }
     return { phase, message, detail, backend: this.backend, speed: this.speed, duration: this.duration, captured, decoded, processed, fromCache: this.fromCache, capturedPct, processedPct };
   }

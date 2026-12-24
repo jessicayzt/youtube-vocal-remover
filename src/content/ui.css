@@ -452,8 +452,16 @@ html[dark] .vrx-panel {
   color: var(--vrx-fg);
 }
 
+/* while it says what the click did ("Clearing…", "Cache cleared") */
+.vrx-clear-cache:disabled {
+  cursor: default;
+  background: none;
+  color: var(--vrx-fg-2);
+}
+
 /* Disabled (switch off): dim the row; sliders/selects stop reacting, the
-   header switch is untouched, and "Clear cache" stays clickable. */
+   header switch is untouched, and "Clear cache" stays clickable (it works with
+   the feature off: it goes through the service worker, not a session). */
 .vrx-panel.vrx-disabled .vrx-controls {
   opacity: 0.55;
 }

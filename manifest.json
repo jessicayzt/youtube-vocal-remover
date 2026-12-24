@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "YouTube Vocal Remover",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Removes vocals from YouTube videos.",
   "minimum_chrome_version": "124",
   "icons": {
@@ -45,6 +45,7 @@
       "js": [
         "src/shared/ranges.js",
         "src/shared/gate.js",
+        "src/shared/echo.js",
         "src/shared/base64.js",
         "src/content/ui.js",
         "src/content/content.js"

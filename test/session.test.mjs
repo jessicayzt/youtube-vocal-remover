@@ -79,6 +79,8 @@ test('the worklet is audible only while the session holds the page audio', async
   s.onControllerMessage({ type: 'vol', volume: 0.8, muted: false });
   assert.equal(lastParams(engine).gain, 0, 'not holding the audio: silent, the page plays');
   s.setTakeover(true);
+  assert.equal(lastParams(engine).gain, 0, 'asked for, but the page has not silenced itself yet: both would be heard');
+  s.onControllerMessage({ type: 'vol', volume: 0.8, muted: false, takeover: true }); // the page reports it has
   assert.equal(lastParams(engine).gain, 0.8, 'holding it: the user volume');
   s.setTakeover(false);
   assert.equal(lastParams(engine).gain, 0, 'handed back: silent again, no second copy under the page audio');
@@ -99,6 +101,7 @@ async function sessionAt(engine, fillInst) {
   // playing: the playback thread reports only while the video plays
   s.lastSync = { mediaTime: 0.5, playing: true, wall: Date.now(), rate: 1 };
   s.setTakeover(true);
+  s.pageTakeover = true; // and the page has silenced itself: we are what is heard
   s.silentSince = Date.now() - 2000; // the guard's 1.5 s of patience has passed
   return { s, p };
 }
@@ -126,27 +129,86 @@ test('a quiet but real instrumental is left alone: silence is the right output t
   s.detachController(p);
 });
 
-test('a silent mixture is handed back as before, without redoing anything', async () => {
+// A silent intro did this on every replay of a finished video: the engine took the audio at once,
+// played the silence, and the guard then gave the page ten fixed seconds of the original, vocals
+// and all, of which the music had long started again for most.
+test('a silent stretch of the track gives the page its audio back only for as long as the silence lasts', async () => {
   const engine = makeEngine();
   const { s, p } = await sessionAt(engine, () => {});
-  s.buffers.mixL.fill(0); s.buffers.mixR.fill(0); // nothing to separate here
+  const tone440 = (x) => Math.round(10000 * Math.sin(2 * Math.PI * 440 * x / SR));
+  const quietTo = Math.round(1.5 * SR); // the track is silent up to 1.5 s, the video is at 0.5 s
+  s.buffers.mixL.fill(0, 0, quietTo); s.buffers.mixR.fill(0, 0, quietTo);
+  for (let x = quietTo; x < 3 * SR; x++) { s.buffers.instL[x] = s.buffers.instR[x] = Math.round(tone440(x) / 2); }
   const cancels = engine.separator.cancels;
   s.onLevel(silentReport());
-  assert.equal(s.takeover, false);
-  assert.match(s.silentReason, /itself silent/);
-  assert.equal(engine.separator.cancels, cancels, 'no reprocessing of a gap');
+  assert.equal(s.takeover, false, 'the page has its (silent) audio');
+  assert.equal(engine.separator.cancels, cancels, 'no reprocessing of silence');
+  assert.equal(s.silenceUntil, 0, 'and no fixed wait');
+  s.updateTakeover();
+  assert.equal(s.takeover, false, 'still silent ahead: the page keeps it');
+  // the video comes up to the music
+  s.lastSync = { mediaTime: 1.0, playing: true, wall: Date.now(), rate: 1 };
+  s.updateTakeover();
+  assert.equal(s.takeover, true, 'sound within the next moments: ours again, before the music starts');
   s.detachController(p);
 });
 
-test('empty output twice makes the engine distrust the backend', async () => {
+test('a soft passage with the player volume low is not taken for a silenced output', async () => {
+  const engine = makeEngine();
+  const { s, p } = await sessionAt(engine, (x, b) => { b.instL[x] = 30; b.instR[x] = -30; });
+  // the instrumental here peaks at 0.0014 (-57 dBFS); at a volume of 5% that leaves the node at 0.00007
+  s.onLevel({ ...silentReport(), srcPeak: 0.0014, outPeak: 0.00007, gain: 0.05 });
+  assert.equal(s.takeover, true, 'we keep the audio');
+  assert.equal(s.silenceUntil, 0, 'no ten seconds of the original at that same low volume');
+  // the player muted: silence is what was asked for, however long it lasts
+  s.silentSince = Date.now() - 60000;
+  s.onLevel({ ...silentReport(), srcPeak: 0.3, outPeak: 0, gain: 0 });
+  assert.equal(s.takeover, true, 'muted is not a fault: unmuting must not find the original playing');
+  assert.equal(s.silenceUntil, 0);
+  // a gain that does not explain the silence is still a fault
+  s.silentSince = Date.now() - 2000;
+  s.onLevel({ ...silentReport(), srcPeak: 0.3, outPeak: 0, gain: 0.8 });
+  assert.equal(s.takeover, false);
+  assert.match(s.silentReason, /silenced after mixing/);
+  s.detachController(p);
+});
+
+test('empty output twice, in different places, makes the engine distrust the backend', async () => {
   const engine = makeEngine();
   const { s, p } = await sessionAt(engine, () => {});
   s.onLevel(silentReport());
   assert.equal(engine.separator.suspected, 0, 'once could be anything');
-  s.lastReprocessAt = 0; s.silenceUntil = 0; s.setTakeover(true); s.silentSince = Date.now() - 2000;
-  s.buffers.instReady.fill(1, 0, 130);
-  s.onLevel(silentReport());
+  // the first stretch is processed again and comes back with audio; a later one then turns out empty too
+  const b = s.buffers;
+  for (let x = 0; x < 3 * SR; x++) { b.instL[x] = 3; b.instR[x] = -3; }
+  for (let x = 3 * SR; x < 6 * SR; x++) { b.mixL[x] = b.mixR[x] = Math.round(10000 * Math.sin(2 * Math.PI * 440 * x / SR)); }
+  b.mixReady.fill(1, 0, Math.ceil(6 * SR / BS)); b.instReady.fill(1, 0, Math.ceil(6 * SR / BS));
+  s.lastReprocessAt = 0; s.silenceUntil = 0; s.lastSync = { mediaTime: 4.5, playing: true, wall: Date.now(), rate: 1 };
+  s.setTakeover(true); s.pageTakeover = true; s.silentSince = Date.now() - 2000;
+  s.onLevel(silentReport(4.5));
   assert.equal(engine.separator.suspected, 1, 'twice is a pattern');
+  s.detachController(p);
+});
+
+// Silence the model really makes of a passage came back the same from every pass, was sent back
+// again each time, handed the audio to the page each time, and on the second round switched the
+// whole engine to WebAssembly.
+test('silence that comes back the same from a second pass is believed', async () => {
+  const engine = makeEngine();
+  const { s, p } = await sessionAt(engine, () => {});
+  s.onLevel(silentReport());
+  assert.equal(s.buffers.instReady[20], 0, 'sent back once');
+  // processed again: exactly nothing, again
+  s.buffers.instReady.fill(1, 0, 130);
+  s.lastReprocessAt = 0; s.silenceUntil = 0; s.lastSync = { mediaTime: 0.5, playing: true, wall: Date.now(), rate: 1 };
+  s.setTakeover(true); s.pageTakeover = true; s.silentSince = Date.now() - 2000;
+  const cancels = engine.separator.cancels;
+  s.onLevel(silentReport());
+  assert.equal(s.takeover, true, 'it is what this passage sounds like without the vocals: we keep playing it');
+  assert.equal(s.buffers.instReady[20], 1, 'not sent back a second time');
+  assert.equal(engine.separator.cancels, cancels);
+  assert.equal(engine.separator.suspected, 0, 'and the backend is not blamed');
+  assert.deepEqual(s.findFailedRuns(), [], 'nor is it found again by a scan of the whole track');
   s.detachController(p);
 });
 
@@ -182,15 +244,34 @@ test('a cached instrumental with empty stretches under an audible mixture is pro
   s.detachController(p);
 });
 
-test('without a cached mixture, only a long empty stretch is distrusted', async () => {
+// An instrumental whose mixture has gone from the cache (evicted first, or cleared mid-save) has
+// nothing to be compared with. A silent passage of the track then looks exactly like a failed
+// inference; taken for one, real silence was un-greened, the audio handed back, and the second
+// such passage switched the engine to WebAssembly. It is judged when the mixture is back.
+test('without a cached mixture an empty stretch is left alone until the audio has been fetched again', async () => {
   const st = stores(10, (x, blk, a) => { if (!(blk < 150 || (blk >= 200 && blk < 210))) { a.instL[x] = 50; a.instR[x] = 50; } });
   const inst = { totalSamples: st.n, instL: st.instL.buffer, instR: st.instR.buffer, instReady: new Uint8Array(st.nb).fill(1).buffer };
   const engine = makeEngine({ cache: { load: async (k) => (k.endsWith('|mix') ? null : inst), save: async () => true, touch() {}, clear() {} } });
   const s = new Session(engine, { videoId: 'c2', duration: 10, title: 't' });
   const p = makePort();
   await s.attachController(p, { settings: v10 });
-  assert.equal(s.buffers.instReady[10], 0, 'three seconds and more of nothing, with no mixture to compare: processed again');
-  assert.equal(s.buffers.instReady[205], 1, 'a short gap could be real silence: kept');
+  assert.equal(s.buffers.instReady[10], 1, 'nothing to compare it with: it may be the silence it looks like');
+  assert.equal(s.fromCache, true);
+  // played through: the track is silent here as far as anyone can tell, so nothing is redone
+  s.lastSync = { mediaTime: 1.0, playing: true, wall: Date.now(), rate: 1 };
+  s.setTakeover(true); s.pageTakeover = true; s.silentSince = Date.now() - 2000;
+  s.onLevel(silentReport(1.0));
+  assert.equal(s.buffers.instReady[10], 1, 'not un-greened');
+  assert.equal(engine.separator.suspected, 0);
+  // the audio is fetched again, and there was sound under blocks 0-149 after all
+  for (let x = 0; x < st.n; x++) { s.buffers.mixL[x] = s.buffers.mixR[x] = tone(x); }
+  s.buffers.mixReady.fill(1);
+  const requests = engine.separator.requests.length;
+  s.onDecodeProgress({ complete: true });
+  assert.equal(s.buffers.instReady[10], 0, 'empty under audible audio: processed again');
+  assert.equal(s.buffers.instReady[205], 1, 'a gap shorter than half a second is kept');
+  assert.equal(s.buffers.instReady[300], 1);
+  assert.ok(engine.separator.requests.length > requests, 'and a job is asked for');
   s.detachController(p);
 });
 
@@ -342,3 +423,245 @@ test('a playback thread still playing under a paused video is paused again', asy
   s.detachController(p);
 });
 
+
+// ---------------------------------------------------------------- who holds the audio, and who is listened to
+const takeovers = (port) => port.sent.filter((m) => m.type === 'takeover').map((m) => m.on);
+const playAt = (s, t, extra = {}) => s.onControllerMessage({ type: 'sync', mediaTime: t, wall: Date.now(), rate: 1, playing: true, ad: false, ...extra });
+
+// The report behind this: a video reloaded (or its tab closed) while it was still being processed
+// played the original and the transposed instrumental together when it was opened again. Progress
+// events arrive whether a page is attached or not; the one after the page had gone recorded "we
+// hold the audio" with nobody to tell, and the next page, finding it already so, was never told.
+test('a page that left while the video was still processing is told to hand its audio over when it comes back', async () => {
+  const engine = makeEngine();
+  const s = new Session(engine, { videoId: 't1', duration: 30, title: 't' });
+  const b = s.buffers, part = Math.floor(b.numBlocks * 2 / 3);
+  b.mixReady.fill(1, 0, part); b.instReady.fill(1, 0, part);
+  const p1 = makePort();
+  await s.attachController(p1, { settings: v10 });
+  playAt(s, 2);
+  assert.deepEqual(takeovers(p1), [true]);
+  s.detachController(p1); // reloaded while the bar is still moving
+  s.onWorkerEvent({ type: 'progress', processedChunks: 5, numChunks: 9 }); // the job carries on without a page
+  assert.equal(s.takeover, false, 'nobody attached: nothing is held');
+  b.mixReady.fill(1); b.instReady.fill(1);
+  s.onWorkerEvent({ type: 'done' });
+  const p2 = makePort();
+  await s.attachController(p2, { settings: v10 });
+  playAt(s, 1);
+  assert.deepEqual(takeovers(p2), [true], 'the new page is told');
+  assert.equal(lastParams(engine).gain, 0, 'and we stay silent until it says it has silenced itself');
+  s.onControllerMessage({ type: 'vol', volume: 0.6, muted: false, takeover: true });
+  assert.equal(lastParams(engine).gain, 0.6);
+  s.detachController(p2);
+});
+
+test('a session kept from an earlier page starts the next page from scratch: nothing held, no position, no hand-back running', async () => {
+  const engine = makeEngine();
+  const s = new Session(engine, { videoId: 't2', duration: 30, title: 't' });
+  s.buffers.mixReady.fill(1); s.buffers.instReady.fill(1);
+  const p1 = makePort();
+  await s.attachController(p1, { settings: v10 });
+  playAt(s, 28);
+  s.handBack(Date.now(), 'something about the end of the track', null, 'content');
+  s.detachController(p1);
+  const p2 = makePort();
+  await s.attachController(p2, { settings: v10 });
+  assert.equal(s.lastSync, null, "the old page's position is not this page's");
+  assert.equal(s.silenceUntil, 0);
+  playAt(s, 0.5);
+  assert.deepEqual(takeovers(p2), [true], 'taken at once: the wait belonged to the page before');
+  s.detachController(p2);
+});
+
+test('a page that is not in the state it was told is told again', async () => {
+  const engine = makeEngine();
+  const s = new Session(engine, { videoId: 't3', duration: 30, title: 't' });
+  s.buffers.mixReady.fill(1); s.buffers.instReady.fill(1);
+  const p = makePort();
+  await s.attachController(p, { settings: v10 });
+  playAt(s, 1, { takeover: false });
+  assert.deepEqual(takeovers(p), [true]);
+  playAt(s, 1.2, { takeover: false });
+  assert.deepEqual(takeovers(p), [true], 'the message is still on its way: not repeated at once');
+  s.takeoverSentAt = Date.now() - 1500; // ... but a second later the page still plays its own audio (the player moved to another element, say)
+  playAt(s, 2.7, { takeover: false });
+  assert.deepEqual(takeovers(p), [true, true], 'told again');
+  assert.equal(lastParams(engine).gain, 0, 'and silent meanwhile');
+  playAt(s, 2.9, { takeover: true });
+  assert.equal(lastParams(engine).gain, 1, 'audible once the page says it is silent');
+  s.takeoverSentAt = Date.now() - 1500;
+  playAt(s, 4.4, { takeover: true });
+  assert.deepEqual(takeovers(p), [true, true], 'in step: nothing more to say');
+  s.detachController(p);
+});
+
+test('only the page that drives the video is listened to, and it is told when another takes over', async () => {
+  const engine = makeEngine();
+  const s = new Session(engine, { videoId: 't4', duration: 30, title: 't' });
+  s.buffers.mixReady.fill(1); s.buffers.instReady.fill(1);
+  const p1 = makePort(), p2 = makePort();
+  await s.attachController(p1, { settings: v10 });
+  s.onControllerMessage({ type: 'sync', mediaTime: 5, wall: Date.now(), rate: 1, playing: true }, p1);
+  await s.attachController(p2, { settings: v10 }); // the same video in a second tab
+  assert.ok(p1.sent.some((m) => m.type === 'displaced'), 'the first tab is told');
+  s.onControllerMessage({ type: 'sync', mediaTime: 20, wall: Date.now(), rate: 1, playing: true }, p2);
+  s.onControllerMessage({ type: 'sync', mediaTime: 5.3, wall: Date.now(), rate: 1, playing: true }, p1);
+  assert.equal(s.lastSync.mediaTime, 20, "the first tab's position reports no longer steer the clock");
+  s.onControllerMessage({ type: 'settings', settings: { ...v10, semitones: 5 } }, p1);
+  assert.equal(s.settings.semitones, 0);
+  s.onControllerMessage({ type: 'bye' }, p1); // the first tab navigates away
+  assert.ok(s.controller === p2, 'its goodbye does not detach the tab that took over');
+  s.onControllerMessage({ type: 'bye' }, p2);
+  assert.equal(s.controller, null);
+});
+
+test('a tab that opens, or carries on playing, does not take the audio output from the one being listened to', async () => {
+  const engine = makeEngine();
+  const a = new Session(engine, { videoId: 'ta', duration: 30, title: 'a' });
+  const b = new Session(engine, { videoId: 'tb', duration: 30, title: 'b' });
+  for (const s of [a, b]) { s.buffers.mixReady.fill(1); s.buffers.instReady.fill(1); }
+  const pa = makePort(), pb = makePort();
+  await a.attachController(pa, { settings: v10 });
+  playAt(a, 3);
+  assert.ok(engine.active === a);
+  await b.attachController(pb, { settings: v10 }); // a second watch tab finishes loading in the background
+  assert.ok(engine.active === a, 'attaching does not take the output from a playing tab');
+  b.onControllerMessage({ type: 'sync', mediaTime: 0, wall: Date.now(), rate: 1, playing: false });
+  assert.ok(engine.active === a);
+  playAt(b, 0.2); // ... until the person starts it
+  assert.ok(engine.active === b, 'what starts playing takes the output');
+  playAt(a, 3.5); playAt(a, 3.8);
+  assert.ok(engine.active === b, 'what merely carries on does not take it back, report after report');
+  b.onControllerMessage({ type: 'sync', mediaTime: 1, wall: Date.now(), rate: 1, playing: false });
+  playAt(a, 4.1);
+  assert.ok(engine.active === a, 'once the other has stopped, it does');
+  a.detachController(pa); b.detachController(pb);
+});
+
+test('a seek ends a hand-back that was about the old place, not one about the audio path', async () => {
+  const engine = makeEngine();
+  const s = new Session(engine, { videoId: 't5', duration: 30, title: 't' });
+  s.buffers.mixReady.fill(1); s.buffers.instReady.fill(1);
+  const p = makePort();
+  await s.attachController(p, { settings: v10 });
+  playAt(s, 5);
+  s.handBack(Date.now(), 'the processed audio for this part was empty; it is being processed again', null, 'content');
+  assert.equal(s.takeover, false);
+  playAt(s, 5.2);
+  assert.equal(s.takeover, false, 'still the same place');
+  playAt(s, 20); // the person skips ahead
+  assert.equal(s.takeover, true, 'another place: taken again');
+  s.handBack(Date.now(), 'the audio output stopped; it is being restarted', null, 'output');
+  playAt(s, 2);
+  assert.equal(s.takeover, false, 'a broken output is no better elsewhere in the track');
+  s.detachController(p);
+});
+
+test('a session the engine has let go does nothing more', async () => {
+  const engine = makeEngine();
+  const s = new Session(engine, { videoId: 't6', duration: 30, title: 't' });
+  s.buffers.mixReady.fill(1, 0, 300); s.buffers.instReady.fill(1, 0, 300); // the first seven seconds are done
+  const p = makePort();
+  await s.attachController(p, { settings: v10 });
+  playAt(s, 1);
+  assert.equal(s.needsProcessing, true);
+  s.drop();
+  assert.deepEqual(takeovers(p), [true, false], 'the page takes its audio back');
+  assert.equal(s.needsProcessing, false, 'no job is started for it again');
+  const before = s.lastSync;
+  playAt(s, 9);
+  assert.ok(s.lastSync === before, 'and it no longer follows the page');
+  assert.equal(s.stateTimer, null);
+});
+
+test('a cache load that arrives after the stores were emptied for another model is discarded', async () => {
+  let release;
+  const st = stores(10, (x, blk, a) => { a.instL[x] = a.instR[x] = 1234; });
+  const inst = { totalSamples: st.n, instL: st.instL.buffer, instR: st.instR.buffer, instReady: new Uint8Array(st.nb).fill(1).buffer };
+  const engine = makeEngine({ cache: { load: () => new Promise((r) => { release = () => r(inst); }), save: async () => true, touch() {}, clear() {} } });
+  const s = new Session(engine, { videoId: 'g1', duration: 10, title: 't' });
+  s.settings = { ...v10 };
+  const loading = s.loadInstFromCache(); // Inst HQ 5's output, slow to arrive
+  s.instGen++; // meanwhile the model was changed and the stores emptied (see switchOutput)
+  s.outputFor = { modelId: 'inst_hq_3', quality: 'high' };
+  release();
+  await loading;
+  assert.equal(s.buffers.instReady[10], 0, "the old model's blocks are not merged into the new model's stores");
+  assert.equal(s.outputFor.modelId, 'inst_hq_3', 'and what the stores hold is not relabelled');
+});
+
+test('a cache load that arrives under a running job ends it, so the track is not processed all over again', async () => {
+  let release;
+  const st = stores(10, (x, blk, a) => { a.instL[x] = a.instR[x] = 1234; });
+  const inst = { totalSamples: st.n, instL: st.instL.buffer, instR: st.instR.buffer, instReady: new Uint8Array(st.nb).fill(1).buffer };
+  const engine = makeEngine({ cache: { load: () => new Promise((r) => { release = () => r(inst); }), save: async () => true, touch() {}, clear() {} } });
+  const s = new Session(engine, { videoId: 'g2', duration: 10, title: 't' });
+  s.settings = { ...v10 };
+  const loading = s.loadInstFromCache();
+  engine.separator.current = s; // the attach did not wait, and a job was started on the empty stores
+  const cancels = engine.separator.cancels;
+  release();
+  await loading;
+  assert.equal(s.complete, true, 'the cache supplied the whole track');
+  assert.ok(engine.separator.cancels > cancels, 'the job that read the empty bitmap is ended');
+});
+
+test('what a session saves is marked with the cache it was made for', async () => {
+  const saved = [];
+  const engine = makeEngine({ cache: { epoch: 7, load: async () => null, save: async (r, epoch) => { saved.push([r.key, epoch]); return true; }, touch() {}, clear() {} } });
+  const s = new Session(engine, { videoId: 'g3', duration: 10, title: 't' });
+  const p = makePort();
+  await s.attachController(p, { settings: v10 });
+  s.buffers.mixReady.fill(1, 0, 5); s.buffers.instReady.fill(1, 0, 5); s.dirtyMix = true; s.dirtyInst = true;
+  await s.persist();
+  assert.equal(saved.length, 2);
+  for (const [key, epoch] of saved) assert.equal(epoch, 7, key + ' carries the epoch of the cache it was made for');
+  engine.cache.epoch = 8; // the cache is cleared
+  s.dirtyMix = true; s.dirtyInst = true;
+  await s.persist();
+  assert.equal(saved.length, 2, 'nothing of a session from before the clear is written back');
+  s.detachController(p);
+});
+
+// A job that has caught up with the fetched audio waits; the worker says so, and says when it is
+// at work again. The session used to stay "waiting" for the rest of the job: the panel said
+// "Waiting for more audio…" while it was processing, and the stall watchdog looked away.
+test('a job that waited for audio and carries on counts as running again', async () => {
+  const engine = makeEngine();
+  const s = new Session(engine, { videoId: 'j1', duration: 30, title: 't' });
+  const p = makePort();
+  await s.attachController(p, { settings: v10 });
+  s.onWorkerEvent({ type: 'backend', backend: 'webgpu' });
+  assert.equal(s.jobState, 'running');
+  s.onWorkerEvent({ type: 'waiting' });
+  assert.equal(s.jobState, 'waiting');
+  assert.match(s.snapshot().detail, /Waiting for more audio/);
+  s.onWorkerEvent({ type: 'running' });
+  assert.equal(s.jobState, 'running');
+  assert.doesNotMatch(String(s.snapshot().detail), /Waiting for more audio/);
+  s.detachController(p);
+});
+
+// Found in review of the change that introduced drop(): the model was changed, and the cache
+// cleared before the switch had finished. The switch's cache load came back without saying what
+// the stores hold, the check after it still saw the old settings, and the switch began again --
+// for ever, zero-filling the whole track on every round.
+test('a model switch on a session that is let go meanwhile ends there', async () => {
+  let release, loads = 0;
+  const engine = makeEngine({ cache: { load: (k) => { loads++; return k.endsWith('|mix') ? Promise.resolve(null) : new Promise((r) => { release = () => r(null); }); }, save: async () => true, touch() {}, clear() {} } });
+  const s = new Session(engine, { videoId: 'sw1', duration: 10, title: 't' });
+  const p = makePort();
+  const attached = s.attachController(p, { settings: v10 });
+  for (let i = 0; i < 5 && !release; i++) await tick();
+  release(); await attached; // nothing cached
+  const before = loads;
+  s.onControllerMessage({ type: 'settings', settings: { ...v10, modelId: 'inst_hq_3' } }); // the switch begins and waits for the cache
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(s.switching, true);
+  s.drop(); // "Clear cache"
+  release();
+  for (let i = 0; i < 50; i++) await tick();
+  assert.equal(s.switching, false, 'the switch has ended');
+  assert.ok(loads - before <= 1, `and did not start over (${loads - before} cache reads)`);
+});

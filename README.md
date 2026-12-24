@@ -16,11 +16,13 @@ Nothing is uploaded; the model, the audio and the results never leave the browse
 * **Whole-track processing with a progress map** – the audio is processed from start to finish,
   independent of where you are in the video. Green marks on YouTube's seek bar (and a strip in
   the panel) show which parts are already processed; amber shows parts that are fetched but not
-  yet processed. Processing prioritises the part you are listening to, so seeking ahead makes the
-  engine jump there first.
+  yet processed. Processing starts where you are listening and works forward from there, then
+  comes back for the part before it, so seeking ahead makes the engine jump there first.
 * **Session cache** – processed audio is kept in memory for the current browser session and in
   the extension's IndexedDB, so replaying a part, reloading the page or coming back to the video
-  later never re-processes it (the cache is capped at 2 GB, oldest videos are evicted first).
+  later never re-processes it (the cache is capped at 2 GB; the least recently used videos are
+  dropped first, each as a whole). **Clear cache** in the panel forgets all of it, in memory and
+  on disk, for every video; a video that is open is fetched and processed again.
 
 ## Install (unpacked)
 
@@ -97,10 +99,13 @@ YouTube tab                                          Extension offscreen documen
    runs flat out.
 4. **Playback.** An AudioWorklet in the offscreen document reads the store, blends
    instrumental/original per the Vocals slider, applies transpose and speed with Signalsmith
-   Stretch, and follows the video clock (the content script sends time/rate/play state; small
-   jitter is ignored, seeks snap). Meanwhile the page's `<video>` is silenced by shadowing its
-   `volume`/`muted` properties, so YouTube's own volume control keeps working and drives our
-   output. Parts that are not decoded yet fall back to YouTube's own audio automatically.
+   Stretch, and follows the video clock (the content script sends time/rate/play state; a
+   play, pause or seek is followed at once, while the periodic position reports in between are
+   weighed several together, so one late reading does not make the audio jump). Meanwhile the
+   page's `<video>` is silenced by shadowing its `volume`/`muted` properties, so YouTube's own
+   volume control keeps working and drives our output; the engine becomes audible only once the
+   page has confirmed that it is silent, rather than playing on top of it. Parts that are
+   not decoded yet fall back to YouTube's own audio automatically.
 
 ## Quality settings
 
@@ -124,7 +129,7 @@ starts a new pass; previous results stay cached.
 ## Development
 
 ```
-node --test test/            # unit tests (FFT, STFT, chunking, container parsers, decoder glue)
+node --test 'test/*.test.mjs'  # unit tests (DSP, container parsers, decoder, engine, cache, playback thread, page scripts)
 node test/model-e2e.mjs      # pushes a synthetic signal through the real ONNX models (slow)
 open test/ui-preview.html    # panel/seek-bar UI mock outside YouTube
 ```

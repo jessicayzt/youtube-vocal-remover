@@ -277,8 +277,23 @@
   let applyingVolume = false; // guards the volumechange our own writes trigger
   let shadowed = null; // { video, volume, muted }
 
+  // Reports about the volume and the takeover reach the extension's own world twice: as a DOM
+  // event, which its listener receives inside this very task, and as a message, as before. The
+  // engine opens its gain on the word that the page is silent; carried by the message alone,
+  // that word left a task later, and on a page busy loading a task can be a good part of a
+  // second in coming -- that long, nothing at all was heard. Each report is numbered, so the
+  // other side can drop whichever copy comes second.
+  let reportSeq = 0;
+  function report(msg) {
+    msg.seq = ++reportSeq;
+    try { document.dispatchEvent(new CustomEvent('vrx-hook-report', { detail: JSON.stringify(Object.assign({ __vrx: true }, msg)) })); } catch (e) { /* the message below still goes */ }
+    post(msg);
+  }
+  // `takeover` rides along with the volume: this is how the engine learns that the page really
+  // is silent now (or has its audio back). It opens its own gain only then; opening it when it
+  // asked, the two were heard together for as long as the request took to get here.
   function reportVolume() {
-    if (shadowed) post({ t: 'vol', volume: shadowed.volume, muted: shadowed.muted });
+    if (shadowed) report({ t: 'vol', volume: shadowed.volume, muted: shadowed.muted, takeover });
   }
   // The element YouTube is playing in. It marks it html5-main-video; a page can hold a second,
   // preloading element, and a selector list would return whichever comes first in the document.
@@ -311,18 +326,21 @@
         } else mutedDesc.set.call(video, v);
       },
     });
+    // moved here while we hold the audio: this element is silenced like the one before it
+    if (takeover) { try { applyingVolume = true; volDesc.set.call(video, 0); } catch (e) { /* ignore */ } finally { applyingVolume = false; } }
     reportVolume();
   }
   function removeShadow() {
     if (!shadowed) return;
     const { video, volume, muted } = shadowed;
+    shadowed = null; // first: the element's own values are put back below, and that must not be taken for a stray change to undo
     try { delete video.volume; delete video.muted; } catch (e) { /* ignore */ }
-    try { volDesc.set.call(video, volume); mutedDesc.set.call(video, muted); } catch (e) { /* ignore */ }
-    shadowed = null;
+    try { applyingVolume = true; volDesc.set.call(video, volume); mutedDesc.set.call(video, muted); } catch (e) { /* ignore */ } finally { applyingVolume = false; }
   }
   function setTakeover(on) {
     takeover = !!on;
-    if (!shadowed) return;
+    // nothing to silence (no player element yet): the engine must not take the page for silent
+    if (!shadowed) { report({ t: 'takeover-state', on: false }); return; }
     const { video, volume, muted } = shadowed;
     try {
       applyingVolume = true;
@@ -350,9 +368,22 @@
   }, true);
 
   // ------------------------------------------------------------------ commands from the isolated world
+  // Commands arrive as window messages. The one that silences or releases the page also comes as
+  // a DOM event, which is handled inside the sender's own task: as a message it took a task of
+  // its own, and on a busy page that is how long the page stayed silent after the engine had
+  // already stopped (a session ending), or kept playing over nothing.
+  document.addEventListener('vrx-hook-cmd', (e) => {
+    let m = null;
+    try { m = JSON.parse(e.detail); } catch (err) { return; }
+    if (!m || m.__vrxCmd !== true) return;
+    e.preventDefault(); // tells the sender it was taken here, so it does not send the message as well
+    handleCommand(m);
+  });
   window.addEventListener('message', (e) => {
     if (e.source !== window || !e.data || e.data.__vrxCmd !== true) return;
-    const m = e.data;
+    handleCommand(e.data);
+  });
+  function handleCommand(m) {
     try {
       if (m.t === 'capture') setCapture(!!m.on);
       else if (m.t === 'heads') resendHeads();
@@ -375,7 +406,7 @@
         post({ t: 'pong', capture: captureEnabled, takeover, shadowed: !!shadowed, videoId, duration });
       }
     } catch (err) { post({ t: 'hook-error', message: String(err) }); }
-  });
+  }
 
   // ------------------------------------------------------------------ hidden helper embed driver
   if (isOurEmbed) {

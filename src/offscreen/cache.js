@@ -2,21 +2,32 @@
 // (or reloading the page) does not repeat capture or separation. Values are Int16 PCM.
 //
 // Two object stores: `tracks` holds the audio records (hundreds of megabytes each), `meta` holds
-// one small { key, bytes, updatedAt } per track. Eviction and stats read `meta` only; reading the
-// audio records just to sum their sizes pulled the whole cache into memory after every save.
+// one small { key, bytes, updatedAt, ... } per track. Eviction and stats read `meta` only; reading
+// the audio records just to sum their sizes pulled the whole cache into memory after every save.
 //
 // The PCM arrays are stored as Blobs. Chrome refuses to serialize an IndexedDB value above about
 // 127 MB, which the mixture of any video longer than some twelve minutes exceeds, so those saves
 // failed -- quietly, after copying the whole track -- every time. Blobs are stored by reference.
+//
+// Keys are `<version>|<videoId>|mix` and `<version>|<videoId>|<modelId>|<quality>`: a video has
+// one mixture and one instrumental per model and quality. Eviction goes by video, never by
+// record (see evict()).
 const DB_NAME = 'vrx-cache';
 const DB_VERSION = 2;
 const STORE = 'tracks';
 const META = 'meta';
 
+/** The video a cache key belongs to. */
+export function videoOfKey(key) { return typeof key === 'string' ? key.split('|')[1] || key : String(key); }
+
 export class TrackCache {
   constructor({ limitBytes = 2 * 1024 * 1024 * 1024 } = {}) {
     this.limitBytes = limitBytes;
     this.dbPromise = null;
+    // Bumped by clear(). A save carries the epoch of the cache it was made for and is refused
+    // once that is no longer the current one: what was cleared stays cleared, even though the
+    // engine session that held the audio was still half-way through writing it out.
+    this.epoch = 0;
   }
 
   open() {
@@ -42,14 +53,23 @@ export class TrackCache {
     return this.dbPromise;
   }
 
-  /** Runs fn(tx) in one transaction over `stores`; resolves with fn's request result (or return value) once the transaction completes. */
-  async _tx(mode, stores, fn) {
+  /**
+   * Runs fn(tx) in one transaction over `stores`; resolves once the transaction completes, with
+   * the result of the request fn returned (undefined when the key was not there), or with fn's
+   * own return value when that is not a request. `guard`, when given, is asked just before the
+   * transaction is created -- after the wait for the database -- and a false answer aborts.
+   */
+  async _tx(mode, stores, fn, guard) {
     const db = await this.open();
+    if (guard && !guard()) throw Object.assign(new Error('the cache was cleared meanwhile'), { cleared: true });
     return new Promise((resolve, reject) => {
       const tx = db.transaction(stores, mode);
       let result;
       try { result = fn(tx); } catch (e) { reject(e); return; }
-      tx.oncomplete = () => resolve(result && result.result !== undefined ? result.result : result);
+      // a request's result, also when that is undefined: handing back the request object itself
+      // for a missing key made "not cached" look like a record to anything that only tested for one
+      const isRequest = !!result && typeof result === 'object' && 'result' in result;
+      tx.oncomplete = () => resolve(isRequest ? result.result : result);
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error || new Error('transaction aborted'));
     });
@@ -74,36 +94,56 @@ export class TrackCache {
     } catch (e) { /* ignore */ }
   }
 
-  /** record: plain object with ArrayBuffer fields; `bytes` must be set by the caller. */
-  async save(record) {
+  /**
+   * record: plain object with ArrayBuffer or Blob fields; `bytes` must be set by the caller.
+   * epoch: the cache epoch the record was made for (see the constructor); omitted means now.
+   */
+  async save(record, epoch = this.epoch) {
+    if (epoch !== this.epoch) return false;
     record.updatedAt = Date.now();
     try {
       const stored = {};
       for (const [k, v] of Object.entries(record)) stored[k] = v instanceof ArrayBuffer ? new Blob([v]) : v;
       await this._tx('readwrite', [STORE, META], (tx) => {
         tx.objectStore(STORE).put(stored);
-        tx.objectStore(META).put({ key: record.key, bytes: record.bytes || 0, updatedAt: record.updatedAt });
-      });
-      await this.evict();
+        tx.objectStore(META).put({ key: record.key, bytes: record.bytes || 0, updatedAt: record.updatedAt, videoId: record.videoId, kind: record.kind, complete: !!record.complete });
+      }, () => epoch === this.epoch);
+      await this.evict(this.limitBytes, record.videoId || videoOfKey(record.key));
       return true;
-    } catch (e) { console.warn('[VocalRemover] cache save failed', e); return false; }
+    } catch (e) { if (!(e && e.cleared)) console.warn('[VocalRemover] cache save failed', e); return false; }
   }
 
-  async evict(limitBytes = this.limitBytes) {
+  /**
+   * Makes room by dropping whole videos, least recently used first. Going by record instead took
+   * a video's mixture before its instrumental every time (the mixture is always the older of the
+   * two by a moment). What was left said "from cache" while the whole audio was fetched again,
+   * and had nothing to compare its silent passages with.
+   */
+  async evict(limitBytes = this.limitBytes, keepVideo = null) {
     const metas = (await this._tx('readonly', [META], (tx) => tx.objectStore(META).getAll())) || [];
     let total = 0;
-    for (const m of metas) total += m.bytes || 0;
-    if (total <= limitBytes) return;
-    metas.sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0)); // oldest first
+    const videos = new Map(); // videoId -> { id, keys, bytes, updatedAt (its most recent record) }
     for (const m of metas) {
+      total += m.bytes || 0;
+      const id = m.videoId || videoOfKey(m.key);
+      let v = videos.get(id);
+      if (!v) { v = { id, keys: [], bytes: 0, updatedAt: 0 }; videos.set(id, v); }
+      v.keys.push(m.key); v.bytes += m.bytes || 0; v.updatedAt = Math.max(v.updatedAt, m.updatedAt || 0);
+    }
+    if (total <= limitBytes) return;
+    const oldestFirst = [...videos.values()].sort((a, b) => a.updatedAt - b.updatedAt);
+    for (const v of oldestFirst) {
       if (total <= limitBytes) break;
-      await this._delete(m.key);
-      total -= m.bytes || 0;
+      if (v.id === keepVideo) continue; // the video just saved stays, even if it alone is over the limit
+      await this._deleteAll(v.keys);
+      total -= v.bytes;
     }
   }
 
-  _delete(key) {
-    return this._tx('readwrite', [STORE, META], (tx) => { tx.objectStore(STORE).delete(key); tx.objectStore(META).delete(key); });
+  _delete(key) { return this._deleteAll([key]); }
+
+  _deleteAll(keys) {
+    return this._tx('readwrite', [STORE, META], (tx) => { for (const key of keys) { tx.objectStore(STORE).delete(key); tx.objectStore(META).delete(key); } });
   }
 
   /** Delete every record whose key does not start with the current version prefix. */
@@ -116,8 +156,21 @@ export class TrackCache {
     } catch (e) { /* ignore */ }
   }
 
+  /**
+   * Empties the cache. Saves made for the cache as it was are refused from this moment on; one
+   * whose transaction already exists runs first and is wiped by this one.
+   */
   async clear() {
-    try { await this._tx('readwrite', [STORE, META], (tx) => { tx.objectStore(STORE).clear(); tx.objectStore(META).clear(); }); return true; } catch (e) { return false; }
+    this.epoch++;
+    try { await this._tx('readwrite', [STORE, META], (tx) => { tx.objectStore(STORE).clear(); tx.objectStore(META).clear(); }); return true; } catch (e) { console.warn('[VocalRemover] cache clear failed', e); return false; }
+  }
+
+  /** Is a finished instrumental saved under this key? Read from the small `meta` store only. */
+  async hasComplete(key) {
+    try {
+      const m = await this._tx('readonly', [META], (tx) => tx.objectStore(META).get(key));
+      return !!(m && m.complete);
+    } catch (e) { return false; }
   }
 
   async stats() {

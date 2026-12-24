@@ -3,7 +3,7 @@
 // the instrumental into the shared instrumental store, block by block, as chunks finalise.
 import * as ort from '../../vendor/ort/ort.min.mjs';
 import { STFT } from '../dsp/stft.js';
-import { MdxGrid, MdxAccumulator } from '../dsp/mdx.js';
+import { MdxGrid, MdxAccumulator, nextChunk } from '../dsp/mdx.js';
 import { OutputChecker, isAudible, energy } from '../dsp/output-check.js';
 
 ort.env.wasm.wasmPaths = new URL('../../vendor/ort/', import.meta.url).href;
@@ -14,7 +14,9 @@ ort.env.wasm.proxy = false;
 // Once the processed audio runs this far ahead of the listener, the job goes easy on the GPU/CPU
 // while the video is playing: every chunk is followed by a pause as long as its own processing
 // took (half duty), so the video's own decoding and compositing are not starved. Not playing,
-// or not yet this far ahead: full speed.
+// or not yet this far ahead: full speed. A job for a video that is not the one being listened
+// to gives way the same way after every chunk for as long as another one plays (`yield`): left
+// alone, a video abandoned half-processed ran flat out under whatever was watched next.
 const PACE_AHEAD_SECONDS = 30;
 const PACE_IDLE_RATIO = 1;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -31,6 +33,7 @@ self.onmessage = (e) => {
     case 'init': registry = m.registry; forceWasm = !!m.forceWasm; break;
     case 'start': startJob(m); break;
     case 'priority': if (job && job.id === m.jobId) { if (m.block != null) job.priorityBlock = m.block; job.playing = !!m.playing; job.wake(); } break;
+    case 'yield': if (job && job.id === m.jobId) job.yield = !!m.on; break;
     case 'mix-progress': if (job && job.id === m.jobId) job.wake(); break;
     case 'cancel': if (job && job.id === m.jobId) { job.cancelled = true; job.wake(); } break;
     default: break;
@@ -94,7 +97,7 @@ async function probeBackend(entry, grid, stft) {
 function startJob(m) {
   const prev = job;
   const j = {
-    id: m.jobId, cancelled: false, priorityBlock: m.priorityBlock ?? null, playing: !!m.playing, waiters: [],
+    id: m.jobId, cancelled: false, priorityBlock: m.priorityBlock ?? null, playing: !!m.playing, yield: !!m.yield, waiters: [],
     wake() { for (const w of this.waiters.splice(0)) w(); },
     wait() { return new Promise((resolve) => this.waiters.push(resolve)); },
   };
@@ -116,7 +119,12 @@ async function runJob(j, m) {
 
   const grid = new MdxGrid({ nFft: spec.nFft, hop: spec.hop, dimT: spec.dimT, overlap: m.overlap, totalSamples: m.totalSamples, blockSize: m.blockSize });
   const stft = new STFT({ nFft: spec.nFft, hop: spec.hop, dimF: spec.dimF });
-  if (!entry.probed) { await probeBackend(entry, grid, stft); entry.probed = true; }
+  // The self-check is the backend's first inference, which compiles its GPU pipelines and can
+  // take minutes on a slow machine. It says so before it starts: the job still counts as
+  // loading (and the panel says so), but the scheduler then allows it the first chunk's five
+  // minutes rather than the model load's three, and two such stalls no longer send a machine
+  // that is merely slow to WebAssembly for good.
+  if (!entry.probed) { post({ type: 'probing', jobId: j.id }); await probeBackend(entry, grid, stft); entry.probed = true; }
   if (j.cancelled) { post({ type: 'cancelled', jobId: j.id }); return; }
   post({ type: 'backend', jobId: j.id, backend, threads: backend === 'wasm' ? ort.env.wasm.numThreads : null });
   const mixL = new Int16Array(m.mixL), mixR = new Int16Array(m.mixR);
@@ -152,23 +160,7 @@ async function runJob(j, m) {
     for (let b = rng[0]; b <= rng[1]; b++) if (!Atomics.load(mixReady, b)) return false;
     return true;
   };
-  const tryFrom = (from) => {
-    let k = acc.nextUnprocessed(from);
-    while (k >= 0) { if (mixReadyForChunk(k)) return k; k = acc.nextUnprocessed(k + 1); }
-    return -1;
-  };
-  const pickChunk = () => {
-    // 1. the chunks under (and just after) the listener's position, so what is playing gets done first
-    if (j.priorityBlock != null) {
-      const pb = Math.max(0, Math.min(grid.numBlocks - 1, j.priorityBlock | 0));
-      const [kmin, kmax] = grid.chunksCoveringBlock(pb);
-      for (let k = kmin; k <= Math.min(grid.numChunks - 1, kmax + 1); k++) if (!acc.processed[k] && mixReadyForChunk(k)) return k;
-    }
-    // 2. otherwise strictly from the start of the video
-    const k = tryFrom(0);
-    if (k >= 0) return k;
-    return acc.nextUnprocessed(0) >= 0 ? -2 : -1; // -2: wait for more decoded audio
-  };
+  const pickChunk = () => nextChunk(grid, acc, j.priorityBlock, mixReadyForChunk); // -2: wait for more decoded audio
 
   // seconds of final audio from the listener's position onwards (capped: only "far enough" matters)
   const aheadSeconds = () => {
@@ -193,10 +185,14 @@ async function runJob(j, m) {
   };
   progress(true);
 
+  let waiting = false;
   while (!j.cancelled) {
     const k = pickChunk();
     if (k === -1) break;
-    if (k === -2) { post({ type: 'waiting', jobId: j.id }); await j.wait(); continue; }
+    if (k === -2) { waiting = true; post({ type: 'waiting', jobId: j.id }); await j.wait(); continue; }
+    // At work again. Without saying so the job still counted as waiting for audio, which the
+    // stall watchdog does not watch: an inference that hung after the first wait was never noticed.
+    if (waiting) { waiting = false; post({ type: 'running', jobId: j.id }); }
     const t0 = performance.now();
     const cs = grid.chunkStart(k);
     for (let i = 0; i < grid.chunkSize; i++) {
@@ -227,7 +223,7 @@ async function runJob(j, m) {
     const inst = (grid.step / 44100) / Math.max(dt, 1e-3);
     speed = speed == null ? inst : speed * 0.7 + inst * 0.3;
     progress(false);
-    if (j.playing && !j.cancelled && aheadSeconds() >= PACE_AHEAD_SECONDS) await sleep(Math.min(2000, dt * 1000 * PACE_IDLE_RATIO));
+    if (!j.cancelled && (j.yield || (j.playing && aheadSeconds() >= PACE_AHEAD_SECONDS))) await sleep(Math.min(2000, dt * 1000 * PACE_IDLE_RATIO));
   }
   progress(true);
   post({ type: j.cancelled ? 'cancelled' : 'done', jobId: j.id, complete: acc.finalCount === grid.numBlocks });

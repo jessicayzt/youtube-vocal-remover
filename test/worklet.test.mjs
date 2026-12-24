@@ -227,3 +227,278 @@ test('audio copied into the playback thread is used when the shared stores show 
   assert.equal(last.pushed, true, 'the report says it is running on copied audio');
   assert.equal(last.instSeen, count, 'and counts only what it can actually see');
 });
+
+// ------------------------------------------------------------------ starting, stopping, following the clock
+const peakOf = (out) => { let p = 0; for (const v of out) { const a = v < 0 ? -v : v; if (a > p) p = a; } return p; };
+const renderMany = (ctx0, count) => { const all = new Float32Array(count * 128); for (let i = 0; i < count; i++) all.set(render(ctx0 + i * 128 / SR), i * 128); return all; };
+/** Stop at `ctx` and render until the fade-out is over and the processor idles. */
+function stopAndIdle(mediaTime, ctx) {
+  proc.onMessage({ type: 'sync', mediaTime, ctxTime: ctx, rate: 1, playing: false });
+  for (let i = 0; i < 6; i++) render(ctx + i * 128 / SR);
+}
+
+// The report: a fully processed video, transposed, reloaded. The pitch shifter overlaps each
+// block with the ones before it and kept them while nothing played, so the first tenth of a
+// second after every restart was the audio from wherever playback had last stopped.
+test('with the pitch shifter in use, a restart plays nothing of where playback last was', () => {
+  setReady([0, 40], [0, 40]); // audio up to 0.93 s, nothing after it
+  proc.onMessage({ type: 'params', params: { vocalLevel: 0, semitones: 3, gain: 1 } });
+  proc.onMessage({ type: 'sync', mediaTime: 0.2, ctxTime: 1000, rate: 1, playing: true });
+  assert.ok(peakOf(renderMany(1000, 100)) > 0.1, 'the tone was playing');
+  stopAndIdle(0.2 + 100 * 128 / SR, 1000 + 100 * 128 / SR);
+  // ... the page reloads, or the person seeks: playback starts where the track holds nothing
+  proc.onMessage({ type: 'sync', mediaTime: 1.4, ctxTime: 1010, rate: 1, playing: true });
+  const after = peakOf(renderMany(1010, 60));
+  assert.ok(after < 1e-4, `nothing of the old position is heard (peak ${after})`);
+});
+
+const largestStep = (out) => { let m = 0; for (let i = 1; i < out.length; i++) m = Math.max(m, Math.abs(out[i] - out[i - 1])); return m; };
+const NATURAL_STEP = 2 * Math.PI * 220 * Math.pow(2, 3 / 12) / SR * 0.25; // the instrumental (220 Hz at 0.25) transposed by +3, per sample
+
+test('a seek while playing, with the pitch shifter in use, does not blend the old place into the new one', () => {
+  setReady([0, 40], [0, 40]);
+  proc.onMessage({ type: 'params', params: { vocalLevel: 0, semitones: 3, gain: 1 } });
+  proc.onMessage({ type: 'sync', mediaTime: 0.2, ctxTime: 1100, rate: 1, playing: true });
+  const before = renderMany(1100, 100);
+  proc.onMessage({ type: 'sync', mediaTime: 1.4, ctxTime: 1100 + 100 * 128 / SR, rate: 1, playing: true });
+  const after = renderMany(1100 + 100 * 128 / SR, 60);
+  // what was playing fades out over two blocks (a cut would click) ...
+  const joined = new Float32Array(128 + 3 * 128); joined.set(before.subarray(99 * 128)); joined.set(after.subarray(0, 3 * 128), 128);
+  assert.ok(largestStep(joined) < NATURAL_STEP * 2.5, `no click where the old place ends (largest step ${largestStep(joined).toFixed(4)}, natural ${NATURAL_STEP.toFixed(4)})`);
+  assert.ok(peakOf(after.subarray(0, 128)) > 0.05, 'the old place is still fading in the first block');
+  // ... and then nothing of it is left: the new place holds no audio
+  const rest = peakOf(after.subarray(3 * 128));
+  assert.ok(rest < 1e-4, `nothing of the old position is heard after the fade (peak ${rest})`);
+});
+
+test('a jump to another place while the pitch shifter plays is a short fade and a fresh start, not a click', () => {
+  setReady([0, nb], [0, nb]);
+  proc.onMessage({ type: 'params', params: { vocalLevel: 0, semitones: 3, gain: 1 } });
+  proc.onMessage({ type: 'sync', mediaTime: 0.2, ctxTime: 1150, rate: 1, playing: true });
+  const before = renderMany(1150, 100);
+  proc.onMessage({ type: 'sync', mediaTime: 1.3127, ctxTime: 1150 + 100 * 128 / SR, rate: 1, playing: true }); // a second further on, at another phase of the tone
+  const after = renderMany(1150 + 100 * 128 / SR, 40);
+  const joined = new Float32Array(128 + after.length); joined.set(before.subarray(99 * 128)); joined.set(after, 128);
+  assert.ok(largestStep(joined) < NATURAL_STEP * 2.5, `no click anywhere across the jump (largest step ${largestStep(joined).toFixed(4)}, natural ${NATURAL_STEP.toFixed(4)})`);
+  assert.equal(proc.timeline.playing, true);
+  assert.ok(Math.abs(proc.mediaAt(proc.timeline, 1150 + 140 * 128 / SR) - (1.3127 + 40 * 128 / SR)) < 1e-6, 'and playback is at the new place');
+  assert.ok(rms(after.subarray(20 * 128)) > 0.1, 'at full level again');
+});
+
+test('a resume somewhere else before the fade-out has finished lets it finish first', () => {
+  setReady([0, nb], [0, nb]);
+  proc.onMessage({ type: 'params', params: { vocalLevel: 0, semitones: 3, gain: 1 } });
+  proc.onMessage({ type: 'sync', mediaTime: 0.2, ctxTime: 1180, rate: 1, playing: true });
+  const before = renderMany(1180, 100);
+  const t = 1180 + 100 * 128 / SR;
+  // a seek, as the page reports it: "not playing, going to 1.3 s", and before the 5 ms fade is over, "playing at 1.3 s"
+  proc.onMessage({ type: 'sync', mediaTime: 1.3127, ctxTime: t, rate: 1, playing: false });
+  const first = render(t);
+  proc.onMessage({ type: 'sync', mediaTime: 1.3127, ctxTime: t + 128 / SR, rate: 1, playing: true });
+  const after = renderMany(t + 128 / SR, 40);
+  const joined = new Float32Array(128 + 128 + after.length); joined.set(before.subarray(99 * 128)); joined.set(first, 128); joined.set(after, 256);
+  assert.ok(largestStep(joined) < NATURAL_STEP * 2.5, `no click (largest step ${largestStep(joined).toFixed(4)}, natural ${NATURAL_STEP.toFixed(4)})`);
+  assert.equal(proc.timeline.playing, true, 'and it does start at the new place');
+  assert.ok(rms(after.subarray(20 * 128)) > 0.1);
+  // a pause that follows is still a pause
+  stopAndIdle(1.5, t + 60 * 128 / SR);
+  assert.equal(proc.timeline.playing, false);
+});
+
+test('a new track does not begin with the last one: what was playing fades out, and the new stores start from nothing', () => {
+  for (const semitones of [3, 0]) {
+    setReady([0, nb], [0, nb]);
+    proc.onMessage({ type: 'params', params: { vocalLevel: 0, semitones, gain: 1 } });
+    proc.onMessage({ type: 'sync', mediaTime: 0.2, ctxTime: 1200, rate: 1, playing: true });
+    const before = renderMany(1200, 100);
+    proc.onMessage(bufferMessage()); // the engine binds another session (another tab takes the output)
+    const t = 1200 + 100 * 128 / SR;
+    const fade = renderMany(t, 3);
+    const joined = new Float32Array(128 + fade.length); joined.set(before.subarray(99 * 128)); joined.set(fade, 128);
+    assert.ok(largestStep(joined) < NATURAL_STEP * 2.5, `no click where the old track ends (transpose ${semitones}: largest step ${largestStep(joined).toFixed(4)})`);
+    assert.ok(fade.subarray(2 * 128).every((v) => v === 0), 'silent two blocks later');
+    // the new session's first report arrives; its stores hold nothing where the video is
+    setReady([0, 40], [0, 40]);
+    proc.onMessage({ type: 'sync', mediaTime: 1.4, ctxTime: 1210, rate: 1, playing: true });
+    const after = peakOf(renderMany(1210, 60));
+    assert.ok(after < 1e-4, `nothing of the previous track is heard (transpose ${semitones}: peak ${after})`);
+    stopAndIdle(1.6, 1220);
+  }
+});
+
+test('a report for the new stores that arrives while the old ones are still fading out is kept for them', () => {
+  setReady([0, nb], [0, nb]);
+  proc.onMessage({ type: 'params', params: { vocalLevel: 0, semitones: 0, gain: 1 } });
+  proc.onMessage({ type: 'sync', mediaTime: 0.2, ctxTime: 1230, rate: 1, playing: true });
+  renderMany(1230, 100);
+  const t = 1230 + 100 * 128 / SR;
+  proc.onMessage(bufferMessage());
+  proc.onMessage({ type: 'sync', mediaTime: 1.0, ctxTime: t, rate: 1, playing: true }); // in the same breath, before the fade has run
+  const out = renderMany(t, 30);
+  assert.equal(proc.timeline.playing, true, 'playing, on the new stores');
+  assert.ok(Math.abs(proc.mediaAt(proc.timeline, t) - 1.0) < 1e-9, 'from where that report said');
+  assert.ok(rms(out.subarray(20 * 128)) > 0.1, 'and audible');
+  stopAndIdle(1.2, t + 40 * 128 / SR);
+});
+
+test('the stores taken away while playing end in a fade, not a click', () => {
+  setReady([0, nb], [0, nb]);
+  proc.onMessage({ type: 'params', params: { vocalLevel: 0, semitones: 3, gain: 1 } });
+  proc.onMessage({ type: 'sync', mediaTime: 0.2, ctxTime: 1260, rate: 1, playing: true });
+  const before = renderMany(1260, 100);
+  proc.onMessage({ type: 'clear' }); // the session was let go (the cache cleared while its video played)
+  const t = 1260 + 100 * 128 / SR;
+  const fade = renderMany(t, 4);
+  const joined = new Float32Array(128 + fade.length); joined.set(before.subarray(99 * 128)); joined.set(fade, 128);
+  assert.ok(largestStep(joined) < NATURAL_STEP * 2.5, `largest step ${largestStep(joined).toFixed(4)}`);
+  assert.ok(fade.subarray(2 * 128).every((v) => v === 0));
+  assert.equal(proc.buffers, null, 'and the stores are gone');
+  proc.onMessage(bufferMessage());
+});
+
+test('a transposed start is at full level and in the new key from its first blocks', () => {
+  setReady([0, nb], [0, nb]);
+  proc.onMessage({ type: 'params', params: { vocalLevel: 1, semitones: 3, gain: 1 } });
+  proc.onMessage({ type: 'sync', mediaTime: 0.2, ctxTime: 1300, rate: 1, playing: true });
+  const steady = rms(renderMany(1300, 200).subarray(100 * 128));
+  stopAndIdle(0.2 + 200 * 128 / SR, 1300 + 200 * 128 / SR);
+  proc.onMessage({ type: 'sync', mediaTime: 0.3, ctxTime: 1310, rate: 1, playing: true });
+  const start = renderMany(1310, 24);
+  assert.equal(proc.stretchMix, 1, 'no crossfade in from the untransposed path');
+  const early = rms(start.subarray(2 * 128, 10 * 128)); // 6 to 29 ms in: the 5 ms start fade is over
+  assert.ok(early > steady * 0.8 && early < steady * 1.25, `level ${early.toFixed(3)} against ${steady.toFixed(3)} once settled`);
+  let zc = 0; const tone = start.subarray(2 * 128);
+  for (let i = 1; i < tone.length; i++) if ((tone[i - 1] < 0) !== (tone[i] < 0)) zc++;
+  const f = zc / 2 / (tone.length / SR);
+  assert.ok(Math.abs(f - 440 * Math.pow(2, 3 / 12)) < 40, `523 Hz from the start, got ${f.toFixed(0)}`);
+});
+
+test('a start begins at its own gain: nothing left over from the last time, no overshoot', () => {
+  setReady([0, nb], [0, nb]);
+  proc.onMessage({ type: 'params', params: { vocalLevel: 0, semitones: 0, gain: 1 } });
+  playSettled(0.5, 1400);
+  stopAndIdle(0.9, 1410);
+  proc.onMessage({ type: 'params', params: { gain: 0 } }); // the page has its own audio back
+  proc.onMessage({ type: 'sync', mediaTime: 0.5, ctxTime: 1420, rate: 1, playing: true });
+  assert.equal(peakOf(renderMany(1420, 20)), 0, 'nothing leaks over the page audio');
+  stopAndIdle(0.9, 1430);
+  proc.onMessage({ type: 'params', params: { gain: 0.2 } });
+  proc.onMessage({ type: 'sync', mediaTime: 0.5, ctxTime: 1440, rate: 1, playing: true });
+  const quiet = peakOf(renderMany(1440, 30));
+  assert.ok(quiet <= 0.25 * 0.2 * 1.01, `never louder than the gain asked for (peak ${quiet})`);
+  assert.ok(quiet > 0.25 * 0.2 * 0.9, 'and at that gain');
+  proc.onMessage({ type: 'params', params: { gain: 1 } });
+});
+
+test('a fade-out finishes what was playing, not the place the video jumped to', () => {
+  setReady([0, nb], [0, nb]);
+  proc.onMessage({ type: 'params', params: { vocalLevel: 0, semitones: 0, gain: 1 } });
+  const tail = 10, ctx2 = 1500 + 200 * 128 / SR;
+  const { at } = playSettled(0.5, 1500, tail);
+  // 'seeking': the video already reports where it is going, and that it is not playing
+  proc.onMessage({ type: 'sync', mediaTime: 1.5, ctxTime: ctx2 + (tail + 1) * 128 / SR, rate: 1, playing: false });
+  const out = render(ctx2 + (tail + 1) * 128 / SR);
+  let worst = 0;
+  for (let i = 0; i < out.length; i++) worst = Math.max(worst, Math.abs(out[i] - (instL[at + 128 + i] / SCALE) * (1 - (i + 1) / 220)));
+  assert.ok(worst < 1e-6, `the fading block continues the old position (off by ${worst})`);
+  for (let i = 0; i < 6; i++) render(ctx2 + (tail + 2 + i) * 128 / SR);
+});
+
+test('one late position report does not move the clock; a lasting offset moves it once', () => {
+  setReady([0, nb], [0, nb]);
+  proc.onMessage({ type: 'params', params: { vocalLevel: 0, semitones: 0, gain: 1 } });
+  const t0 = 1600;
+  proc.onMessage({ type: 'sync', mediaTime: 0.1, ctxTime: t0, rate: 1, playing: true });
+  render(t0);
+  const before = proc.snaps;
+  const soft = (dt, off) => proc.onMessage({ type: 'sync', mediaTime: 0.1 + dt + off, ctxTime: t0 + dt, rate: 1, playing: true, soft: true });
+  soft(0.2, 0.002); soft(0.4, -0.045); soft(0.6, 0.001); soft(0.8, 0.003); soft(1.0, -0.002); soft(1.2, 0.001);
+  assert.equal(proc.snaps, before, 'a single reading 45 ms out is not followed');
+  assert.equal(proc.timeline.media, 0.1);
+  for (let k = 0; k < 6; k++) soft(1.4 + 0.2 * k, 0.050 + (k % 2 ? 0.004 : -0.004)); // the video really is 50 ms further on
+  assert.equal(proc.snaps, before + 1, 'a lasting offset is followed, once');
+  const off = proc.mediaAt(proc.timeline, t0 + 3) - (0.1 + 3);
+  assert.ok(Math.abs(off - 0.05) < 0.006, `by about the offset (${(off * 1000).toFixed(1)} ms)`);
+  // the player saying it moved is followed at once, as before
+  proc.onMessage({ type: 'sync', mediaTime: 1.0, ctxTime: t0 + 3, rate: 1, playing: true });
+  assert.equal(proc.snaps, before + 2);
+  assert.equal(proc.timeline.media, 1.0);
+  // and so is a periodic report that is far off: that is a move the events did not announce
+  soft(3.2, -0.6);
+  assert.equal(proc.snaps, before + 3);
+});
+
+test('noisy position reports do not make the audio jump again and again', () => {
+  setReady([0, nb], [0, nb]);
+  const t0 = 1700;
+  let seed = 12345;
+  const rnd = () => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return seed / 4294967296; };
+  const jitter = () => (rnd() * 2 - 1) * 0.040; // each reading up to 40 ms early or late
+  proc.onMessage({ type: 'sync', mediaTime: 0.1 + 0.040, ctxTime: t0, rate: 1, playing: true }); // the first reading is the worst one
+  render(t0);
+  const before = proc.snaps;
+  for (let k = 1; k <= 600; k++) { // 100 s of reports, six a second
+    const dt = k / 6;
+    proc.onMessage({ type: 'sync', mediaTime: 0.1 + dt + jitter(), ctxTime: t0 + dt, rate: 1, playing: true, soft: true });
+  }
+  const moved = proc.snaps - before;
+  assert.ok(moved <= 3, `the clock settles instead of chasing every reading (moved ${moved} times in 100 s)`);
+  const off = proc.mediaAt(proc.timeline, t0 + 100) - (0.1 + 100);
+  assert.ok(Math.abs(off) < 0.03, `and ends close to the true position (${(off * 1000).toFixed(1)} ms)`);
+  sent.length = 0;
+  renderMany(t0 + 100, 120);
+  const last = sent.filter((m) => m.type === 'level').pop();
+  assert.equal(last.snaps, proc.snaps, 'the count is reported, so an unsteady page clock can be seen');
+});
+
+// Found in review: the old-speed timeline kept for the crossfade outlived a speed change that was
+// undone within it, and was played from, much later, when the transpose was switched on.
+test('a speed change undone at once leaves nothing behind for a later change of transpose', () => {
+  setReady([0, nb], [0, nb]);
+  proc.onMessage({ type: 'params', params: { vocalLevel: 0, semitones: 0, gain: 1 } });
+  playSettled(0.3, 1750);
+  const ctx = 1750 + 211 * 128 / SR;
+  proc.onMessage({ type: 'sync', mediaTime: 0.3 + 11 * 128 / SR, ctxTime: ctx, rate: 1.25, playing: true });
+  render(ctx);
+  proc.onMessage({ type: 'sync', mediaTime: 0.3 + 12 * 128 / SR, ctxTime: ctx + 128 / SR, rate: 1, playing: true }); // set back before the crossfade was over
+  renderMany(ctx + 128 / SR, 60);
+  assert.equal(proc.bypassTl, null, 'the old-speed timeline is let go');
+  // seconds later, at a different place, the transpose is switched on
+  proc.onMessage({ type: 'sync', mediaTime: 1.1, ctxTime: ctx + 70 * 128 / SR, rate: 1, playing: true });
+  const settled = renderMany(ctx + 70 * 128 / SR, 20);
+  proc.onMessage({ type: 'params', params: { semitones: 3 } });
+  const out = renderMany(ctx + 90 * 128 / SR, 20);
+  const joined = new Float32Array(128 + out.length); joined.set(settled.subarray(19 * 128)); joined.set(out, 128);
+  assert.ok(largestStep(joined) < 0.05, `no click when the transpose comes in (largest step ${largestStep(joined).toFixed(3)})`);
+  proc.onMessage({ type: 'params', params: { semitones: 0 } });
+  stopAndIdle(1.5, ctx + 120 * 128 / SR);
+});
+
+test('a change of speed crossfades without the untouched path stuttering through it', () => {
+  setReady([0, nb], [0, nb]);
+  proc.onMessage({ type: 'params', params: { vocalLevel: 0, semitones: 0, gain: 1 } });
+  playSettled(0.3, 1800);
+  const ctx = 1800 + 200 * 128 / SR + 11 * 128 / SR;
+  proc.onMessage({ type: 'sync', mediaTime: 0.3 + 11 * 128 / SR, ctxTime: ctx, rate: 1.25, playing: true });
+  const out = renderMany(ctx, 12); // the 1024-sample crossfade and a little more
+  let step = 0;
+  for (let i = 1; i < out.length; i++) step = Math.max(step, Math.abs(out[i] - out[i - 1]));
+  assert.ok(step < 0.05, `no jumps between blocks (largest step ${step.toFixed(3)}; a 220 Hz tone at 0.25 moves 0.008 a sample)`);
+  assert.equal(proc.stretchMix, 1);
+  stopAndIdle(0.9, 1900);
+});
+
+test('a speed change undone before its crossfade is over comes back to the untouched path without a jump', () => {
+  setReady([0, nb], [0, nb]);
+  proc.onMessage({ type: 'params', params: { vocalLevel: 0, semitones: 0, gain: 1 } });
+  playSettled(0.3, 2100);
+  const ctx = 2100 + 211 * 128 / SR;
+  proc.onMessage({ type: 'sync', mediaTime: 0.3 + 11 * 128 / SR, ctxTime: ctx, rate: 1.25, playing: true });
+  const a = renderMany(ctx, 3); // 9 ms at the new speed, crossfading towards the shifter
+  proc.onMessage({ type: 'sync', mediaTime: 0.3 + 11 * 128 / SR + 3 * 128 / SR * 1.25, ctxTime: ctx + 3 * 128 / SR, rate: 1, playing: true });
+  const b = renderMany(ctx + 3 * 128 / SR, 20);
+  const joined = new Float32Array(a.length + b.length); joined.set(a); joined.set(b, a.length);
+  assert.ok(largestStep(joined) < 0.05, `no jump at the change or at its undoing (largest step ${largestStep(joined).toFixed(3)}; a 220 Hz tone at 0.25 moves 0.008 a sample)`);
+  assert.equal(proc.stretchMix, 0, 'back on the untouched path');
+  stopAndIdle(1.5, ctx + 40 * 128 / SR);
+});

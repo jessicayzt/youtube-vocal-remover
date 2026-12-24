@@ -139,8 +139,14 @@ export class SegmentStore {
    * Contiguous run of segments containing time t, or null. Streams whose init segments are
    * byte-identical (e.g. the main player and the helper embed fetching the same format) are
    * merged, so a decode window can take its margin segment from either of them.
+   *
+   * `sample` is the position t stands for, as a whole sample. A gap sits at a whole sample; a
+   * segment's end does not. A segment that ends within the sample before the gap still
+   * "contains" the gap's time, and has nothing for it: picked all the same, it was decoded a
+   * second time for nothing, that one sample was marked decoded without ever being written, and
+   * the audio that followed began one sample late -- a tick, wherever the stream had paused.
    */
-  runAt(t) {
+  runAt(t, sample = null) {
     const now = Date.now();
     const groups = new Map(); // initKey -> { initBytes, init, segments[], lastAppendAt }
     for (const s of this.streams.values()) {
@@ -169,7 +175,7 @@ export class SegmentStore {
       let idx = -1;
       for (let i = 0; i < list.length; i++) {
         const seg = list[i];
-        if (seg.start <= t + GAP_TOLERANCE && seg.end > t) { idx = i; break; }
+        if (seg.start <= t + GAP_TOLERANCE && seg.end > t && (sample === null || Math.round(seg.end * SAMPLE_RATE) > sample)) { idx = i; break; }
         if (seg.start > t + GAP_TOLERANCE) break;
       }
       if (idx < 0) continue;
@@ -287,10 +293,13 @@ export class IncrementalDecoder {
         return;
       }
       const gapSec = gap / SAMPLE_RATE;
-      const run = this.store.runAt(gapSec);
+      const run = this.store.runAt(gapSec, gap);
       if (!run) {
-        // nothing covers this gap yet; if capture ended and only a short tail is missing, silence it
-        if (this.finishing && this.totalSamples - gap < SAMPLE_RATE * 1.5) { this._silence(gap, this.totalSamples); continue; }
+        // nothing covers this gap yet; if capture ended and only a short tail is missing, silence it.
+        // Not while a segment is still held back, though: the helper says it has ended within
+        // moments of its last append, and that append -- the tail itself -- is in quarantine then.
+        // Silenced at that point, the last second of the track was stored as silence for good.
+        if (this.finishing && !this._quarantinePending() && this.totalSamples - gap < SAMPLE_RATE * 1.5) { this._silence(gap, this.totalSamples); continue; }
         // otherwise look for decodable material further on
         const next = this.store.nextCoveredStart(gapSec);
         if (next === null) { if (unsettled || this._quarantinePending()) this._scheduleSettle(); return; }
@@ -370,6 +379,11 @@ export class IncrementalDecoder {
     const firstStart = segs[0].start;
     const expected = Math.round((segs[segs.length - 1].end - firstStart) * SAMPLE_RATE);
     const actual = audio.length;
+    // For reading in the engine's console (verbose level): how much shorter than its timestamps
+    // each window came back says how the browser treats the codec's pre-roll and padding, which
+    // is what the placement below has to guess.
+    console.debug('[VocalRemover] decoded window', firstStart.toFixed(3), '-', segs[segs.length - 1].end.toFixed(3), run.init.container, run.init.codec,
+      segs.length, 'segments, leading margin', mStart < wStart, 'expected', expected, 'got', actual, 'short by', expected - actual);
     let decodedStart = firstStart;
     // mid-stream windows lose the codec pre-roll at the very beginning: realign by the shortfall
     const shortfall = expected - actual;

@@ -49,13 +49,16 @@ export class SeparatorClient {
     const s = this.current;
     if (!s) return;
     let limit;
-    if (s.jobState === 'loading') limit = JOB_STALL_MS.loading;
+    // the backend's self-check is its first inference: it gets the first chunk's allowance
+    if (s.jobState === 'loading') limit = this.probing ? JOB_STALL_MS.firstChunk : JOB_STALL_MS.loading;
     else if (s.jobState === 'running') limit = this.advanced ? JOB_STALL_MS.running : JOB_STALL_MS.firstChunk;
     else return; // waiting for audio, or between states
     const idle = Date.now() - this.lastEventAt;
     if (idle > limit) {
-      // a model that cannot even load twice in a row is not going to on this backend
-      if (s.jobState === 'loading' && ++this.loadingStalls >= 2 && !this.forceWasm) { this.forceWasm = true; console.warn('[VocalRemover] the model would not load on WebGPU; switching to WebAssembly'); }
+      // A model that cannot load, or cannot get through its first inference, twice in a row is
+      // not going to on this backend. (Counted for the load only, a GPU that wedged on its first
+      // chunk was restarted every five minutes for ever.)
+      if ((s.jobState === 'loading' || !this.advanced) && ++this.loadingStalls >= 2 && !this.forceWasm) { this.forceWasm = true; console.warn('[VocalRemover] the model would not get going on WebGPU; switching to WebAssembly'); }
       this.restartWorker(`no progress for ${Math.round(idle / 1000)} s while ${s.jobState}`);
     }
   }
@@ -71,6 +74,7 @@ export class SeparatorClient {
   }
 
   setActive(session) {
+    this.listening(); // the job under way may now be for a video in the background, or no longer
     if (!session || !session.needsProcessing) { this.schedule(); return; }
     if (this.current === session) return;
     const i = this.queue.indexOf(session);
@@ -117,6 +121,17 @@ export class SeparatorClient {
   }
 
   priority(session, block, playing) { if (this.current === session) this.worker.postMessage({ type: 'priority', jobId: session.jobId, block, playing: !!playing }); }
+
+  /** Is another video than this session's being listened to right now? Its job then gives way (see the worker). */
+  shouldYield(session) {
+    const active = this.engine.active;
+    return !!active && active !== session && !!active.playingLive;
+  }
+
+  /** The session holding the audio output started or stopped playing: a job running for another video is told. */
+  listening() {
+    if (this.current) this.worker.postMessage({ type: 'yield', jobId: this.current.jobId, on: this.shouldYield(this.current) });
+  }
   mixProgress(session) { if (this.current === session) this.worker.postMessage({ type: 'mix-progress', jobId: session.jobId }); }
 
   schedule() {
@@ -127,9 +142,10 @@ export class SeparatorClient {
     this.current = next;
     next.jobId = ++this.counter;
     next.jobState = 'loading';
+    next.progressMark = null; // set by this job's first report
     this.lastEventAt = Date.now();
-    this.startChunks = null; this.advanced = false;
-    this.worker.postMessage({ type: 'start', jobId: next.jobId, ...next.jobParams() });
+    this.startChunks = null; this.advanced = false; this.probing = false;
+    this.worker.postMessage({ type: 'start', jobId: next.jobId, ...next.jobParams(), yield: this.shouldYield(next) });
   }
 
   onMessage(m) {
@@ -137,11 +153,17 @@ export class SeparatorClient {
     const session = this.current && this.current.jobId === m.jobId ? this.current : null;
     if (!session) return;
     this.lastEventAt = Date.now();
+    if (m.type === 'probing') { this.probing = true; return; } // the backend's self-check has begun (see watchdog)
+    if (m.type === 'backend') this.probing = false;
     if (m.type === 'progress' && session.jobErrors && m.processedChunks >= (session.errorChunks || 0) + 3) {
       // working again: an error long ago must not count towards giving up for good
       session.jobErrors = 0;
     }
-    if (m.type === 'progress' && m.processedChunks > (session.progressMark || 0)) { session.progressMark = m.processedChunks; session.incompleteDones = 0; }
+    if (m.type === 'progress') {
+      // progress within this job (its first report is where it started from)
+      if (session.progressMark == null) session.progressMark = m.processedChunks;
+      else if (m.processedChunks > session.progressMark) { session.progressMark = m.processedChunks; session.incompleteDones = 0; }
+    }
     if (m.type === 'progress') {
       if (this.startChunks == null) this.startChunks = m.processedChunks;
       else if (m.processedChunks > this.startChunks) { this.advanced = true; this.loadingStalls = 0; }
@@ -173,7 +195,12 @@ export class SeparatorClient {
       // job had read the bitmap (an empty instrumental found, a cache entry repaired). Nothing else
       // would ever schedule them, so they go back in the queue -- a few times at most without
       // progress, so a job that keeps finishing early cannot spin.
-      const again = m.type === 'cancelled' || (m.type === 'done' && (session.incompleteDones = (session.incompleteDones || 0) + 1) <= 3);
+      // Only a job that ends with work left over counts: counting every 'done' used up the three
+      // tries on jobs that had finished properly, and a later one that ended with holes was then
+      // never scheduled again.
+      const incomplete = m.type === 'done' && session.needsProcessing;
+      if (m.type === 'done' && !incomplete) session.incompleteDones = 0;
+      const again = m.type === 'cancelled' || (incomplete && (session.incompleteDones = (session.incompleteDones || 0) + 1) <= 3);
       if (again && session.needsProcessing && !this.queue.includes(session)) {
         if (this.engine.active === session) this.queue.unshift(session); else this.queue.push(session);
       }

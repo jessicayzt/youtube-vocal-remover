@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ComplexFFT, RealFFT } from '../src/dsp/fft.js';
 import { STFT } from '../src/dsp/stft.js';
-import { MdxGrid, MdxAccumulator } from '../src/dsp/mdx.js';
+import { MdxGrid, MdxAccumulator, nextChunk } from '../src/dsp/mdx.js';
 
 function rng(seed) { let s = seed >>> 0; return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }; }
 
@@ -186,4 +186,58 @@ test('MdxAccumulator sequential processing finalises blocks promptly', () => {
     assert.ok(finalsAfter[k] >= expectMin, `after chunk ${k}: ${finalsAfter[k]} < ${expectMin}`);
   }
   assert.ok(acc.pending.size <= 2, 'only the overlapping tail stays pending');
+});
+
+// ------------------------------------------------------------------ the order chunks are processed in
+// The report behind it: started mid-video while the job was still running, playback kept running
+// into audio that was not done (the vocals cut back in, a second at a time), because the job kept
+// one chunk ahead of the listener and spent the rest of its time on the start of the video.
+function schedule({ seconds = 240, overlap = 0.5 } = {}) {
+  const grid = new MdxGrid({ nFft: 6144, hop: 1024, dimT: 256, overlap, totalSamples: seconds * 44100 });
+  const acc = new MdxAccumulator(grid, { onBlockFinal() {} });
+  const done = (k) => { acc.processed[k] = 1; acc.processedCount++; };
+  return { grid, acc, done };
+}
+
+test('chunks are processed from the listener forward to the end, and only then from the start', () => {
+  const { grid, acc, done } = schedule();
+  const all = () => true;
+  const listener = Math.floor((120 * 44100) / 1024); // the video is at 2:00
+  const [kmin] = grid.chunksCoveringBlock(listener);
+  const order = [];
+  for (let i = 0; i < 12; i++) { const k = nextChunk(grid, acc, listener, all); order.push(k); done(k); }
+  assert.deepEqual(order, Array.from({ length: 12 }, (_, i) => kmin + i), 'a run ahead of the listener, not one chunk and then the beginning');
+  while (nextChunk(grid, acc, listener, all) >= kmin) done(nextChunk(grid, acc, listener, all)); // ... to the end of the video
+  assert.equal(nextChunk(grid, acc, listener, all), 0, 'then the part before the listener, from the start');
+  for (let k = 0; k < kmin; k++) done(k);
+  assert.equal(nextChunk(grid, acc, listener, all), -1, 'and then nothing is left');
+});
+
+test('with no listener position the video is processed from the start', () => {
+  const { grid, acc, done } = schedule();
+  assert.equal(nextChunk(grid, acc, null, () => true), 0);
+  done(0);
+  assert.equal(nextChunk(grid, acc, null, () => true), 1);
+});
+
+test('chunks whose audio is not fetched yet are passed over, and the job waits when nothing else is left', () => {
+  const { grid, acc, done } = schedule();
+  const listener = Math.floor((120 * 44100) / 1024);
+  const [kmin] = grid.chunksCoveringBlock(listener);
+  const fetchedTo = kmin + 3; // audio is in up to three chunks past the listener; the helper is still fetching
+  const ready = (k) => k < fetchedTo;
+  const order = [];
+  for (let i = 0; i < 3; i++) { const k = nextChunk(grid, acc, listener, ready); order.push(k); done(k); }
+  assert.deepEqual(order, [kmin, kmin + 1, kmin + 2]);
+  assert.equal(nextChunk(grid, acc, listener, ready), 0, 'nothing more ahead yet: the time goes to the start of the video');
+  for (let k = 0; k < kmin; k++) done(k);
+  assert.equal(nextChunk(grid, acc, listener, ready), -2, 'all that can be done is done: wait for audio');
+});
+
+test('a seek back to an unprocessed part is followed', () => {
+  const { grid, acc, done } = schedule();
+  const at = (sec) => Math.floor((sec * 44100) / 1024);
+  for (let i = 0; i < 5; i++) done(nextChunk(grid, acc, at(120), () => true));
+  const [k30] = grid.chunksCoveringBlock(at(30));
+  assert.equal(nextChunk(grid, acc, at(30), () => true), k30, 'the work moves to where the listener went');
 });

@@ -11,10 +11,11 @@ YouTube Vocal Remover does not collect, store or transmit any personal data.
   `youtube-nocookie.com` domain so that the whole track can be processed ahead of playback.
 - **Local storage only.** Your settings (on/off, vocals level, transpose, model, quality) are kept
   in the browser's extension storage. Processed audio is cached in the browser's IndexedDB so a
-  video does not have to be processed twice; the cache is capped at 2 GB, oldest first, and can
-  be emptied with the panel's "Clear cache" button or by removing the extension.
+  video does not have to be processed twice; the cache is capped at 2 GB, least recently used
+  videos first, and is emptied (together with what the extension holds in memory) by the panel's
+  "Clear cache" button, or by removing the extension.
 - **No analytics, no accounts, no identifiers.**
 
 Questions: https://github.com/jessicayzt/youtube-vocal-remover/issues
 
-Last updated: 2026-09-21
+Last updated: 2026-12-24

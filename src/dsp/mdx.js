@@ -165,6 +165,32 @@ export class MdxAccumulator {
 }
 
 /**
+ * Which chunk to process next: its index, -1 when none is left, -2 when what is left still
+ * waits for audio (`mixReadyForChunk(k)` says whether chunk k's audio is decoded).
+ *
+ * From the listener's position forward to the end of the video, then from the start. The
+ * earlier order -- the chunks under the listener and one more, then "strictly from the start"
+ * -- kept a single chunk of lookahead whenever playback began beyond what had been processed
+ * from the start (a resumed video, a seek ahead): the listener kept running into audio that was
+ * not done yet, and the vocals cut back in for a second at a time, again and again, while the
+ * job worked on the beginning of the video behind them.
+ */
+export function nextChunk(grid, acc, priorityBlock, mixReadyForChunk) {
+  const from = (k0) => {
+    for (let k = acc.nextUnprocessed(k0); k >= 0; k = acc.nextUnprocessed(k + 1)) if (mixReadyForChunk(k)) return k;
+    return -1;
+  };
+  if (priorityBlock != null) {
+    const pb = Math.max(0, Math.min(grid.numBlocks - 1, priorityBlock | 0));
+    const k = from(grid.chunksCoveringBlock(pb)[0]);
+    if (k >= 0) return k;
+  }
+  const k = from(0);
+  if (k >= 0) return k;
+  return acc.nextUnprocessed(0) >= 0 ? -2 : -1;
+}
+
+/**
  * Fill chunk input [L, R] (Float32Array chunkSize) for chunk k from a sample reader.
  * reader(start, count, outL, outR) fills samples in original coordinates; it must zero
  * out-of-range samples itself.

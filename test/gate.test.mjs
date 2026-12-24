@@ -88,3 +88,15 @@ test('the two peaks say which side went quiet', () => {
   assert.equal(cause({ srcPeak: 0.5, outPeak: 0 }), 'after-mix', 'read audio but emitted none');
   assert.equal(cause({ srcPeak: 0, outPeak: 0 }), 'source', 'the decoded audio is itself silent');
 });
+
+// A soft passage with the player's volume low, or the player muted, is quiet because the person
+// made it so. Taken for a silenced output, it handed the audio to the page for ten seconds: at
+// the same low volume with the vocals back, or, unmuted within them, the plain original.
+test('silence that the volume explains is not a fault; silence that it does not explain is', () => {
+  assert.equal(cause({ srcPeak: 0.0014, outPeak: 0.00007, gain: 0.05, envelope: 1 }), 'by-volume');
+  assert.equal(cause({ srcPeak: 0.3, outPeak: 0, gain: 0, envelope: 1 }), 'by-volume', 'muted');
+  assert.equal(cause({ srcPeak: 0.3, outPeak: 0, gain: 0.8, envelope: 1 }), 'after-mix');
+  assert.equal(cause({ srcPeak: 0.3, outPeak: 0, gain: 0.8, envelope: 0 }), 'after-mix', 'an envelope that never opened is a fault, whatever the volume');
+  assert.equal(cause({ srcPeak: 0.3, outPeak: 0 }), 'after-mix', 'no gain reported: taken as full');
+  assert.equal(cause({ srcPeak: 0, outPeak: 0, gain: 0.8 }), 'source');
+});

@@ -365,9 +365,10 @@
     }
     qualityWrap.append(el('span', 'vrx-label', 'Quality'), qualitySelect);
 
-    const clearCache = el('button', 'vrx-text-btn vrx-clear-cache', 'Clear cache');
+    const CLEAR_LABEL = 'Clear cache';
+    const clearCache = el('button', 'vrx-text-btn vrx-clear-cache', CLEAR_LABEL);
     clearCache.type = 'button';
-    clearCache.title = 'Forget the processed audio kept for this session';
+    clearCache.title = 'Forget all processed audio, in memory and on disk. Videos are fetched and processed again when played.';
 
     controls.append(vocalsWrap, transposeWrap, modelWrap, qualityWrap, clearCache);
     root.append(header, strip, status, controls);
@@ -458,7 +459,27 @@
     });
 
     retry.addEventListener('click', function () { call(on.retry); });
-    clearCache.addEventListener('click', function () { call(on.clearCache); });
+    // The button says what happened: with nothing to see, a click that worked and one that did
+    // nothing looked the same. on.clearCache may return a promise of true (cleared) or false.
+    let clearBusy = false;
+    clearCache.addEventListener('click', function () {
+      if (clearBusy || typeof on.clearCache !== 'function') return;
+      let outcome;
+      try { outcome = on.clearCache(); } catch (e) { outcome = false; }
+      clearBusy = true;
+      clearCache.disabled = true;
+      clearCache.textContent = 'Clearing…';
+      Promise.resolve(outcome).then(function (ok) { return ok !== false; }, function () { return false; }).then(function (ok) {
+        if (destroyed) return;
+        clearCache.textContent = ok ? 'Cache cleared' : 'Could not clear the cache';
+        setTimeout(function () {
+          clearBusy = false;
+          if (destroyed) return;
+          clearCache.textContent = CLEAR_LABEL;
+          clearCache.disabled = false;
+        }, 2500);
+      });
+    });
 
     /* ---- state display (hot path: only write what changed) ---- */
 

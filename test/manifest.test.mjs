@@ -69,3 +69,76 @@ test('the helper tries the cookieless embed before anything signed in', () => {
   assert.match(content, /HELPER_STAGES = \['embed-nocookie', 'embed-iframe', 'watch-iframe', 'watch-tab'\]/);
   assert.match(content, /www\.youtube-nocookie\.com/);
 });
+
+// ---------------------------------------------------------------- 0.1.5: what the page asks of the engine, and how
+const background = readFileSync(new URL('../src/background.js', import.meta.url), 'utf8');
+const stripComments = (src) => src.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
+
+// "Clear cache" over the session's port needed a running session and reached the disk only.
+test('Clear cache goes through the service worker, and the page starts its session over', () => {
+  const code = stripComments(content);
+  assert.match(code, /chrome\.runtime\.sendMessage\(\{ type: 'clear-cache' \}\)/);
+  assert.doesNotMatch(code, /sendToEngine\(\{ type: 'clear-cache' \}\)/, 'not over the port');
+  assert.match(code, /case 'cache-cleared':\s*if \(S\.sessionActive\) restartSession\(/, 'a page told so by the engine starts over, every time it is told');
+  // A second clear moments after the first drops the session the first one's restart had just
+  // made. A "restarted a moment ago" guard ignored the engine saying so, and the tab was left on
+  // a session that no longer existed.
+  assert.doesNotMatch(code, /lastRestartAt/);
+  assert.match(code, /const portAtClick = S\.port;/);
+  assert.match(code, /if \(S\.sessionActive && S\.port === portAtClick\) restartSession\(/, 'and by itself only if it is still on the connection it had at the click');
+  assert.match(code, /port\.onMessage\.addListener\(\(m\) => \{ if \(S\.port === port\) handleEngineMessage\(m\); \}\);/, 'what an abandoned connection still delivers is ignored');
+  assert.match(background, /msg\.type === 'clear-cache'/);
+  assert.match(background, /engine-clear-cache/);
+});
+
+test('every position report says whether the page is silenced for the engine', () => {
+  const sync = content.slice(content.indexOf('function sendSync('), content.indexOf('function attachVideo('));
+  assert.match(sync, /takeover: pageSilenced\(\)/);
+  assert.match(content, /const pageSilenced = \(\) => S\.takeover && S\.pageTakeover;/, 'silent for the engine only when asked for and confirmed');
+  assert.match(content, /if \(m\.t === 'vol'\) \{ if \(!freshReport\(m\)\) return; S\.pageTakeover = !!m\.takeover;/, "taken from the page-world hook's report, each once");
+  assert.match(content, /document\.addEventListener\('vrx-hook-report'/, 'which also arrives as a DOM event, inside the task that silenced the page');
+  assert.match(content, /cmdHookNow\(\{ t: 'takeover', on \}\)/, 'and the command goes the same way');
+});
+
+// The engine repeats its request when the page is not in the state it was told. Dropped in the
+// page as "already asked for", the repeat never reached the hook, and the engine waited for a
+// confirmation that could not come.
+test('a repeated takeover request reaches the hook unless it is already in effect', () => {
+  const fn = content.slice(content.indexOf('  function setTakeover(on) {'), content.indexOf('// ---------------------------------------------------------------- hidden helper player'));
+  assert.match(fn, /if \(S\.takeover === on && S\.pageTakeover === on\) return;/);
+  assert.doesNotMatch(stripComments(fn), /if \(S\.takeover === on\) return;/);
+});
+
+test('a page displaced by another tab on the same video says so and offers Retry', () => {
+  assert.match(stripComments(content), /case 'displaced':\s*failSession\(/);
+});
+
+// The wait for eight seconds of buffer let the original play on after every reload of a track
+// the engine already held; the panel's mount point could add seconds more.
+test('a finished track the engine already holds does not wait for the player to buffer, nor for the panel', () => {
+  const start = content.slice(content.indexOf('async function startSession()'), content.indexOf('function teardownSession()'));
+  assert.match(start, /const held = await trackHeld\(videoId\);/);
+  assert.match(start, /held === 'memory' \? ENGINE_MIN_BUFFER_HELD_SECONDS/);
+  assert.match(content, /ENGINE_MIN_BUFFER_HELD_SECONDS = 0\.5;/);
+  assert.doesNotMatch(stripComments(content), /await mountUI\(\)/, 'the session does not wait for the panel to mount');
+  assert.match(background, /msg\.type === 'track-status'/);
+});
+
+test('a navigation that ends where it began starts the session again', () => {
+  assert.match(content, /addEventListener\('yt-navigate-start'[^\n]*S\.navStoppedAt = Date\.now\(\)/);
+  assert.match(content, /if \(S\.navStoppedAt && S\.settings\.enabled && !S\.sessionActive && currentVideoId\(\) && \(navigationFinished \|\| Date\.now\(\) - S\.navStoppedAt > 5000\)\) startSession\(\);/);
+});
+
+test("the helper's events travel in the same queue as its audio, so 'ended' cannot overtake the last segments", () => {
+  const helper = content.slice(content.indexOf('if (isOurEmbed) {'), content.indexOf('// ================================================================ controller role'));
+  assert.match(helper, /m\.t === 'embed'\) \{ const \{ t, buf, \.\.\.rest \} = m; relayQueue\.control\(\{ type: 'embed', \.\.\.rest \}\); \}/);
+});
+
+test('the scripts the page script depends on are loaded before it', () => {
+  const iso = manifest.content_scripts.find((cs) => cs.js.includes('src/content/content.js'));
+  for (const dep of ['src/shared/ranges.js', 'src/shared/gate.js', 'src/shared/echo.js', 'src/shared/base64.js', 'src/content/ui.js']) {
+    assert.ok(iso.js.includes(dep), dep + ' is listed');
+    assert.ok(iso.js.indexOf(dep) < iso.js.indexOf('src/content/content.js'), dep + ' comes first');
+  }
+  assert.match(content, /globalThis\.VRX\.echo\.createEchoFilter\(\)/);
+});
