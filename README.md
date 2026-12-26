@@ -101,7 +101,11 @@ YouTube tab                                          Extension offscreen documen
    instrumental/original per the Vocals slider, applies transpose and speed with Signalsmith
    Stretch, and follows the video clock (the content script sends time/rate/play state; a
    play, pause or seek is followed at once, while the periodic position reports in between are
-   weighed several together, so one late reading does not make the audio jump). Meanwhile the
+   weighed several together, so one late reading does not make the audio jump). When the clock
+   does have to be moved a little, what is heard is not: the stretcher plays a few percent
+   faster or slower until it has caught up, and is brought in for that when nothing is
+   transposed. The page's own clock starts a few hundredths of a second late after every play
+   and seek; that is measured and allowed for, so those starts need no move at all. Meanwhile the
    page's `<video>` is silenced by shadowing its `volume`/`muted` properties, so YouTube's own
    volume control keeps working and drives our output; the engine becomes audible only once the
    page has confirmed that it is silent, rather than playing on top of it. Parts that are
@@ -126,6 +130,29 @@ starts a new pass; previous results stay cached.
 * The first run after loading the extension compiles the model for your GPU; expect a few
   seconds before the progress map starts moving.
 
+## Troubleshooting
+
+The extension keeps a short debug log in memory: what each part did and when (page script, page
+hook, engine, playback thread, cache, separation), with the settings, the ids of the videos it
+handled and the status messages the panel showed. It holds no audio and is gone when the browser
+closes. To read it, click the extension's toolbar icon and press **Copy debug log** (to the
+clipboard) or **Save debug log** (a text file in your downloads folder). The engine's copy
+survives page reloads, so one log covers a whole test: play, reload, clear the cache, refresh.
+
+Lines look like this:
+
+```
+13:00:12.209 worklet  [VIDEO_ID] pitch shifter emptied and primed  transpose=3 rate=1
+13:00:12.210 session  [VIDEO_ID] asking the page for its audio  why="audio is at hand at the playhead"
+13:00:12.212 hook     [VIDEO_ID] page silenced (element volume set to 0)  elementVolumeNow=0
+13:00:12.214 session  [VIDEO_ID] the page confirms its own audio is silent  msAfterAsking=4
+13:00:12.214 session  [VIDEO_ID] engine audible  gain=1 transpose=3
+```
+
+The same lines appear live in the consoles (at the Verbose level): the YouTube tab's console for
+`page` and `hook`, and the engine's console (chrome://extensions, "Inspect views: offscreen.html")
+for the rest.
+
 ## Development
 
 ```
@@ -135,5 +162,6 @@ open test/ui-preview.html    # panel/seek-bar UI mock outside YouTube
 ```
 
 Layout: `src/content/` page scripts, `src/offscreen/` engine (decoder, worker, worklet, cache),
-`src/dsp/` FFT/STFT/MDX chunking, `src/media/` MSE container parsers, `vendor/` ONNX Runtime Web
+`src/dsp/` FFT/STFT/MDX chunking, `src/media/` MSE container parsers, `src/shared/` helpers used
+on both sides (among them the debug log), `vendor/` ONNX Runtime Web
 and Signalsmith Stretch, `models/` ONNX models with their parameters in `models.json`.

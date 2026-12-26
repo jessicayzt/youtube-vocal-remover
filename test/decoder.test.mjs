@@ -28,6 +28,11 @@ class FakeOfflineAudioContext {
     let n = Math.round((end - start) * SR);
     let t0 = start;
     if (start > 0.001) { n -= PRESKIP; t0 = start + PRESKIP / SR; }
+    // What Chrome was seen to do (a debug log of a real run): the file at the start of the
+    // stream comes back short as well, by a little more than a mid-stream one.
+    else if (globalThis.__startLoses) { n -= globalThis.__startLoses; t0 = start + globalThis.__startLoses / SR; }
+    // ... and the one that holds the stream's last packet is short at its end too.
+    if (globalThis.__endTrim && end >= globalThis.__endTrim.streamEnd - 0.001) n -= globalThis.__endTrim.samples;
     const L = new Float32Array(n), R = new Float32Array(n);
     for (let i = 0; i < n; i++) { const t = t0 + i / SR; L[i] = Math.sin(2 * Math.PI * 440 * t); R[i] = -L[i]; }
     decodeCalls.push({ start, end, n });
@@ -397,3 +402,208 @@ test('the last segment, delivered just before the helper says it has ended, is d
   const { maxErr, checked } = checkSamples(buffers, [[from, to]]);
   assert.ok(checked > 50 && maxErr < 0.02, `the tail holds its audio, not silence (error ${maxErr} over ${checked} samples)`);
 });
+
+// ------------------------------------------------------------------ what Chrome really returns
+// Measured in a real run (the extension's debug log): the first window of an Opus stream came
+// back 353 samples short, every later one 287 short, and the last one 432 short.
+function zeroRuns(buffers, from, to, min = 16) {
+  const runs = [];
+  let start = -1;
+  for (let x = from; x <= to; x++) {
+    const zero = x < to && buffers.mixL[x] === 0;
+    if (zero && start < 0) start = x;
+    if (!zero && start >= 0) { if (x - start >= min) runs.push([start, x]); start = -1; }
+  }
+  return runs;
+}
+
+test('the window at the start of the stream is placed like the others: no gap of silence where it meets the next', async () => {
+  decodeCalls.length = 0;
+  globalThis.__startLoses = 353;
+  try {
+    const total = Math.round(DURATION * SR);
+    const store = new SegmentStore({ quarantineMs: 0 });
+    const buffers = new TrackBuffers(total);
+    const decoder = new IncrementalDecoder(store, buffers, () => {}, { windowSeconds: 0.6, minWindowSeconds: 0.5 });
+    store.ingest({ key: 'A', source: 'embed', mime: 'audio/webm', bytes: fixture, expectedDuration: DURATION });
+    decoder.pump(); await settle(decoder);
+    assert.ok(decoder.isComplete(), 'complete: ' + JSON.stringify(decoder.decodedSamples));
+    assert.ok(decodeCalls.length >= 3 && decodeCalls[0].start < 0.001, 'several windows, the first from the start');
+    // the audio is where its time says, from the first sample the browser returned onwards
+    const { maxErr, checked } = checkSamples(buffers, [[353, total]]);
+    assert.ok(checked > 500);
+    assert.ok(maxErr < 0.02, `sample alignment error ${maxErr}`);
+    // and nowhere after the start is there a stretch of silence (there used to be 353 samples of
+    // it where the first window ended)
+    assert.deepEqual(zeroRuns(buffers, 353, total), []);
+    // what the browser dropped at the very start is silence, counted as decoded
+    assert.deepEqual(zeroRuns(buffers, 0, 400), [[0, 353]]);
+  } finally { globalThis.__startLoses = 0; }
+});
+
+test("the stream's last window is not moved by what was trimmed off its end", async () => {
+  decodeCalls.length = 0;
+  const TRIM = 145;
+  globalThis.__endTrim = { streamEnd: DURATION, samples: TRIM };
+  try {
+    const total = Math.round(DURATION * SR);
+    const store = new SegmentStore({ quarantineMs: 0 });
+    const buffers = new TrackBuffers(total);
+    const decoder = new IncrementalDecoder(store, buffers, () => {}, { windowSeconds: 0.6, minWindowSeconds: 0.5 });
+    store.ingest({ key: 'A', source: 'embed', mime: 'audio/webm', bytes: fixture, expectedDuration: DURATION });
+    decoder.pump(); await settle(decoder);
+    decoder.finish(); await settle(decoder);
+    assert.ok(decoder.isComplete(), 'complete: ' + JSON.stringify(decoder.decodedSamples));
+    const last = decodeCalls[decodeCalls.length - 1];
+    assert.ok(last.start > 0.5 && last.end >= DURATION - 0.001, 'the last window is a mid-stream one that reaches the end');
+    // every sample up to where the trimmed stream ends is where its time says (it used to sit
+    // 145 samples late in the last window)
+    const { maxErr } = checkSamples(buffers, [[0, total - TRIM - 1]]);
+    assert.ok(maxErr < 0.02, `sample alignment error ${maxErr}`);
+    assert.deepEqual(zeroRuns(buffers, 0, total - TRIM - 1), [], 'and nothing is missing before it');
+  } finally { globalThis.__endTrim = null; }
+});
+
+// From a debug log: "Clear cache" was pressed while the video played, capture started over at the
+// player's buffer edge (1:40), and that run was decoded with nothing in front of it. The background
+// fetch brought the audio before it a minute later -- and the few milliseconds of silence at 1:40
+// stayed, because the window that had decoded that spot properly stopped writing just short of it.
+test('a run that began mid-video is written again at its start once the audio before it has arrived', async () => {
+  decodeCalls.length = 0;
+  const total = Math.round(DURATION * SR);
+  const store = new SegmentStore({ quarantineMs: 0 });
+  const buffers = new TrackBuffers(total);
+  const progress = [];
+  const decoder = new IncrementalDecoder(store, buffers, (p) => progress.push(p), { windowSeconds: 0.6, minWindowSeconds: 0.5 });
+  const init = units.find((u) => u.kind === 'init');
+  const media = units.filter((u) => u.kind === 'media');
+  const K = 3; // capture starts with this cluster
+  store.ingest({ key: 'main', source: 'main', mime: 'audio/webm', bytes: init.bytes, expectedDuration: DURATION });
+  for (const u of media.slice(K)) store.ingest({ key: 'main', source: 'main', mime: 'audio/webm', bytes: u.bytes, expectedDuration: DURATION });
+  decoder.pump(); await settle(decoder);
+  const S = Math.round(media[K].info.start * SR);
+  assert.deepEqual(zeroRuns(buffers, S, S + 2000), [[S, S + PRESKIP]], 'decoded cold: what the browser dropped at its start is silence');
+  assert.deepEqual(decoder.coldStarts, [S], 'and the decoder knows it');
+  assert.equal(progress.flatMap((p) => p.rewrote || []).length, 0);
+  // the audio before it arrives (the background fetch, from the start of the video)
+  store.ingest({ key: 'helper', source: 'embed', mime: 'audio/webm', bytes: init.bytes, expectedDuration: DURATION });
+  for (const u of media.slice(0, K)) store.ingest({ key: 'helper', source: 'embed', mime: 'audio/webm', bytes: u.bytes, expectedDuration: DURATION });
+  decoder.pump(); await settle(decoder);
+  assert.ok(decoder.isComplete(), 'complete: ' + JSON.stringify(decoder.decodedSamples));
+  assert.deepEqual(zeroRuns(buffers, 0, total), [], 'no silence is left where the run began');
+  const { maxErr } = checkSamples(buffers, [[0, total]]);
+  assert.ok(maxErr < 0.02, `sample alignment error ${maxErr}`);
+  // whoever processed the first version is told which samples changed
+  const rewrote = progress.flatMap((p) => p.rewrote || []);
+  assert.equal(rewrote.length, 1);
+  assert.equal(rewrote[0][0], S);
+  assert.ok(rewrote[0][1] - S >= 3528, 'the dropped pre-roll and the stretch the decoder needs to settle');
+  assert.deepEqual(decoder.coldStarts, [], 'done with');
+});
+
+test('a run that begins mid-video and never gets the audio before it stays as it was decoded', async () => {
+  const total = Math.round(DURATION * SR);
+  const store = new SegmentStore({ quarantineMs: 0 });
+  const buffers = new TrackBuffers(total);
+  const progress = [];
+  const decoder = new IncrementalDecoder(store, buffers, (p) => progress.push(p), { windowSeconds: 0.6, minWindowSeconds: 0.5 });
+  const init = units.find((u) => u.kind === 'init');
+  const media = units.filter((u) => u.kind === 'media');
+  store.ingest({ key: 'main', source: 'main', mime: 'audio/webm', bytes: init.bytes, expectedDuration: DURATION });
+  for (const u of media.slice(3)) store.ingest({ key: 'main', source: 'main', mime: 'audio/webm', bytes: u.bytes, expectedDuration: DURATION });
+  decoder.pump(); await settle(decoder);
+  const S = Math.round(media[3].info.start * SR);
+  const { maxErr } = checkSamples(buffers, [[S + PRESKIP, total]]);
+  assert.ok(maxErr < 0.02, 'the later windows of the run (which have a lead-in) are not taken for cold starts: ' + maxErr);
+  assert.deepEqual(decoder.coldStarts, [S], 'only the first');
+  assert.equal(progress.flatMap((p) => p.rewrote || []).length, 0, 'nothing is rewritten without better audio to write');
+});
+
+test('a cold start is also written again when no gap is left to bring a window to it', async () => {
+  // The watched player's run begins mid-video; the background fetch, in a format that cannot be
+  // decoded together with it, first delivers everything before that spot (decoded right up to
+  // it, with nothing of its own beyond) and only then the audio that follows.
+  decodeCalls.length = 0;
+  const total = Math.round(DURATION * SR);
+  const store = new SegmentStore({ quarantineMs: 0 });
+  const buffers = new TrackBuffers(total);
+  const progress = [];
+  const decoder = new IncrementalDecoder(store, buffers, (p) => progress.push(p), { windowSeconds: 0.6, minWindowSeconds: 0.5 });
+  const init = units.find((u) => u.kind === 'init');
+  const media = units.filter((u) => u.kind === 'media');
+  const initB = new Uint8Array(init.bytes.length + 3); initB.set(init.bytes); initB.set([0xec, 0x81, 0x00], init.bytes.length); // another format
+  const K = 3;
+  const S = Math.round(media[K].info.start * SR);
+  store.ingest({ key: 'main', source: 'main', mime: 'audio/webm', bytes: init.bytes, expectedDuration: DURATION });
+  for (const u of media.slice(K)) store.ingest({ key: 'main', source: 'main', mime: 'audio/webm', bytes: u.bytes, expectedDuration: DURATION });
+  decoder.pump(); await settle(decoder);
+  store.ingest({ key: 'helper', source: 'embed', mime: 'audio/webm', bytes: initB, expectedDuration: DURATION });
+  for (const u of media.slice(0, K)) store.ingest({ key: 'helper', source: 'embed', mime: 'audio/webm', bytes: u.bytes, expectedDuration: DURATION });
+  store.streams.get('helper').lastAppendAt = Date.now() - 5000; // it has gone quiet for now: what it brought is decoded
+  decoder.pump(); await settle(decoder);
+  assert.ok(decoder.isComplete(), 'every sample is accounted for');
+  assert.deepEqual(zeroRuns(buffers, 0, total), [[S, S + PRESKIP]], 'but the run still begins with the silence of its cold start');
+  // the background fetch carries on past that spot
+  store.ingest({ key: 'helper', source: 'embed', mime: 'audio/webm', bytes: media[K].bytes, expectedDuration: DURATION });
+  store.streams.get('helper').lastAppendAt = Date.now() - 5000;
+  decoder.pump(); await settle(decoder);
+  assert.deepEqual(zeroRuns(buffers, 0, total), [], 'now it is written again from audio that has its lead-in');
+  const { maxErr } = checkSamples(buffers, [[0, total]]);
+  assert.ok(maxErr < 0.02, `sample alignment error ${maxErr}`);
+  const rewrote = progress.flatMap((p) => p.rewrote || []);
+  assert.deepEqual(rewrote.map(([a]) => a), [S]);
+  assert.ok(rewrote[0][1] <= S + 4410, 'only that stretch is touched');
+  assert.deepEqual(decoder.coldStarts, []);
+});
+
+// From a debug log: "Clear cache" at 2:19 of a 4:27 video. Capture started over at the player's
+// buffer edge, which that late in a video is its last segment: the first window this decoder saw
+// was the stream's last one, 662 samples short (287 of pre-roll, 375 trimmed off the end). All
+// of it was taken for pre-roll, and the end of the track was placed, and processed, 8.5 ms late.
+test("the stream's last window is placed by the pre-roll its header declares, also when it is the first one decoded", async () => {
+  decodeCalls.length = 0;
+  const TRIM = 375;
+  globalThis.__endTrim = { streamEnd: DURATION, samples: TRIM };
+  try {
+    const total = Math.round(DURATION * SR);
+    const store = new SegmentStore({ quarantineMs: 0 });
+    const buffers = new TrackBuffers(total);
+    const decoder = new IncrementalDecoder(store, buffers, () => {});
+    const init = units.find((u) => u.kind === 'init');
+    const media = units.filter((u) => u.kind === 'media');
+    store.ingest({ key: 'main', source: 'main', mime: 'audio/webm', bytes: init.bytes, expectedDuration: DURATION });
+    const tail = media.slice(-2);
+    for (const u of tail) store.ingest({ key: 'main', source: 'main', mime: 'audio/webm', bytes: u.bytes, expectedDuration: DURATION });
+    // the stream's header says how much the browser drops at the start of a file (the fixture's own
+    // codec has no such delay; the stand-in decoder above drops PRESKIP samples, as for Opus)
+    store.streams.get('main').init.codecDelaySeconds = PRESKIP / SR;
+    decoder.finish(); await settle(decoder);
+    assert.equal(decodeCalls.length >= 1 && decodeCalls[0].start > 0.5, true, 'one mid-stream window, and it reaches the end');
+    const S = Math.round(tail[0].info.start * SR);
+    const { maxErr, checked } = checkSamples(buffers, [[S + PRESKIP, total - TRIM - 1]]);
+    assert.ok(checked > 50);
+    assert.ok(maxErr < 0.02, `the audio is where its time says: ${maxErr}`);
+  } finally { globalThis.__endTrim = null; }
+});
+
+// The header is only a guide for that one case. What a browser drops at the start of a file need
+// not be, to the sample, what the stream declares; where the two differ, what was seen decides.
+// (Taking the header's word for every window put each of them a millisecond out.)
+for (const [label, off] of [['less', -40], ['more', 40]]) {
+  test(`windows are placed by what the browser is seen to drop when the header declares ${label}`, async () => {
+    decodeCalls.length = 0;
+    const total = Math.round(DURATION * SR);
+    const store = new SegmentStore({ quarantineMs: 0 });
+    const buffers = new TrackBuffers(total);
+    const decoder = new IncrementalDecoder(store, buffers, () => {}, { windowSeconds: 0.6, minWindowSeconds: 0.5 });
+    store.ingest({ key: 'A', source: 'embed', mime: 'audio/webm', bytes: fixture, expectedDuration: DURATION });
+    store.streams.get('A').init.codecDelaySeconds = (PRESKIP + off) / SR;
+    decoder.pump(); await settle(decoder);
+    assert.ok(decoder.isComplete(), 'complete: ' + JSON.stringify(decoder.decodedSamples));
+    assert.ok(decodeCalls.filter((c) => c.start > 0.5).length >= 2, 'several mid-stream windows');
+    const { maxErr, checked } = checkSamples(buffers, [[0, total]]);
+    assert.ok(checked > 500);
+    assert.ok(maxErr < 0.02, `sample alignment error ${maxErr}`);
+    assert.deepEqual(zeroRuns(buffers, 0, total), []);
+  });
+}

@@ -10,6 +10,10 @@
   p { margin: 6px 0; }
   .muted { opacity: .7; }
   code { font-size: 12px; }
+  .log { display: flex; gap: 8px; margin: 12px 0 4px; }
+  button { font: inherit; padding: 5px 10px; border: 1px solid rgba(128, 128, 128, .5); border-radius: 6px; background: transparent; color: inherit; cursor: pointer; }
+  button:hover { border-color: currentColor; }
+  button:focus-visible { outline: 2px solid #3ea6ff; outline-offset: 1px; }
 </style>
 </head>
 <body>
@@ -17,6 +21,12 @@
   <p>Open a video on <b>youtube.com/watch</b>. A control panel appears right under the player.</p>
   <p>Turn it on to fetch the video's audio, remove the vocals, and hear the result in sync with the video.</p>
   <p class="muted" id="status">Checking engine…</p>
+  <div class="log">
+    <button type="button" id="copy-log" title="What the extension did lately, as text, for troubleshooting: events, timings, settings, video ids and the panel's status messages. No audio.">Copy debug log</button>
+    <button type="button" id="save-log" title="The same, saved as a text file in your downloads folder.">Save debug log</button>
+  </div>
+  <p class="muted" id="log-status"></p>
+  <script src="src/shared/log.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -502,3 +502,280 @@ test('a speed change undone before its crossfade is over comes back to the untou
   assert.equal(proc.stretchMix, 0, 'back on the untouched path');
   stopAndIdle(1.5, ctx + 40 * 128 / SR);
 });
+
+// ------------------------------------------------------------------ what the thread reports for the debug log
+async function freshProc() {
+  const p = new Registered();
+  for (let i = 0; i < 400 && !p.wasmReady; i++) await new Promise((r) => setTimeout(r, 25));
+  p.onMessage(bufferMessage());
+  return p;
+}
+const Q = 128 / SR;
+function run(p, ctxTime, quanta) {
+  for (let k = 0; k < quanta; k++) { globalThis.currentTime = ctxTime + k * Q; p.process([], [[new Float32Array(128), new Float32Array(128)]]); }
+  return ctxTime + quanta * Q;
+}
+const eventsSince = (mark) => sent.slice(mark).flatMap((m) => ((m.type === 'events' || m.type === 'level') && m.events ? m.events : []));
+const levelsSince = (mark) => sent.slice(mark).filter((m) => m.type === 'level');
+
+test('the thread reports each start, and that the pitch shifter was emptied for it', async () => {
+  mixReady.fill(1); instReady.fill(1);
+  const p = await freshProc();
+  const mark = sent.length;
+  p.onMessage({ type: 'params', params: { vocalLevel: 0, semitones: 3, gain: 1 } });
+  globalThis.currentTime = 5;
+  p.onMessage({ type: 'sync', mediaTime: 0.5, ctxTime: 5, rate: 1, playing: true });
+  run(p, 5, 100); // a little over a quarter of a second: one level report
+  const ev = eventsSince(mark);
+  const start = ev.find((e) => e.e === 'start');
+  assert.ok(start && start.pitchShifter === true && start.transpose === 3 && Math.abs(start.at - 0.5) < 0.01, JSON.stringify(ev));
+  assert.ok(Math.abs(start.t - 5) < 0.01, 'stamped with the audio clock');
+  assert.equal(ev.filter((e) => e.e === 'pitch shifter emptied and primed').length, 1);
+  const level = levelsSince(mark).pop();
+  assert.equal(level.starts, 1);
+  assert.equal(level.resets, 1);
+  assert.equal(level.rawMs, 0, 'everything under the playhead is processed');
+});
+
+test('a stop is reported once the thread has gone quiet, with no level report to carry it', async () => {
+  mixReady.fill(1); instReady.fill(1);
+  const p = await freshProc();
+  p.onMessage({ type: 'params', params: { vocalLevel: 0, semitones: 0, gain: 1 } });
+  p.onMessage({ type: 'sync', mediaTime: 0.5, ctxTime: 5, rate: 1, playing: true });
+  let t = run(p, 5, 100);
+  const mark = sent.length;
+  globalThis.currentTime = t;
+  p.onMessage({ type: 'sync', mediaTime: 0.5 + (t - 5), ctxTime: t, rate: 1, playing: false });
+  run(p, t, 10); // the fade-out, then idle
+  const idle = sent.slice(mark).filter((m) => m.type === 'events');
+  assert.equal(idle.length, 1, 'sent once, by itself');
+  const stop = idle[0].events.find((e) => e.e === 'stop');
+  assert.ok(stop && Math.abs(stop.at - (0.5 + (t - 5))) < 0.01);
+  run(p, t + 10 * Q, 20);
+  assert.equal(sent.slice(mark).filter((m) => m.type === 'events').length, 1, 'and not again while idle');
+});
+
+test('the periodic position reports are summed up: how far they were from the thread clock', async () => {
+  mixReady.fill(1); instReady.fill(1);
+  const p = await freshProc();
+  p.onMessage({ type: 'params', params: { vocalLevel: 0, semitones: 0, gain: 1 } });
+  p.onMessage({ type: 'sync', mediaTime: 0.2, ctxTime: 5, rate: 1, playing: true });
+  const mark = sent.length;
+  let t = 5;
+  for (let i = 0; i < 40; i++) {
+    t = run(p, t, 4);
+    const off = (i % 2 ? 0.005 : -0.005); // readings scattered five milliseconds either way
+    p.onMessage({ type: 'sync', mediaTime: 0.2 + (t - 5) + off, ctxTime: t, rate: 1, playing: true, soft: true });
+  }
+  run(p, t, 100);
+  const ev = eventsSince(mark);
+  const sum = ev.find((e) => e.e === 'position reports against our clock');
+  assert.ok(sum, JSON.stringify(ev));
+  assert.equal(sum.reports, 40);
+  assert.ok(Math.abs(sum.minMs + 5) < 0.5 && Math.abs(sum.maxMs - 5) < 0.5 && Math.abs(sum.meanMs) < 0.5, JSON.stringify(sum));
+  assert.equal(ev.filter((e) => e.e.startsWith('clock moved')).length, 0, 'and nothing was moved for them');
+});
+
+test('audio heard with nothing processed under the playhead is counted', async () => {
+  mixReady.fill(1); instReady.fill(0);
+  const p = await freshProc();
+  p.onMessage({ type: 'params', params: { vocalLevel: 0, semitones: 0, gain: 1 } });
+  p.onMessage({ type: 'sync', mediaTime: 0.2, ctxTime: 5, rate: 1, playing: true });
+  const mark = sent.length;
+  let t = run(p, 5, 100);
+  const raw = levelsSince(mark).pop();
+  assert.ok(raw.rawMs > 200, 'a quarter of a second of the untouched mixture: ' + raw.rawMs);
+  instReady.fill(1);
+  const mark2 = sent.length;
+  t = run(p, t, 200); // two reports: the first still covers the end of the stretch above
+  assert.equal(levelsSince(mark2).pop().rawMs, 0);
+  // with the engine's gain closed nothing is heard, so nothing is counted
+  instReady.fill(0);
+  p.onMessage({ type: 'params', params: { gain: 0 } });
+  const mark3 = sent.length;
+  run(p, t, 200);
+  assert.equal(levelsSince(mark3).pop().rawMs, 0);
+  instReady.fill(1);
+});
+
+// ------------------------------------------------------------------ a clock that has to be moved
+// From a debug log of a real run: the clock was moved after every play and every seek (by 43 to
+// 44 ms, a second later) and after most reloads (by 30 to 56 ms). On the pitch shifter such a
+// move made one beat come 50 ms early or 145 ms late; on the untouched path it was a splice.
+const CLICK_EVERY = 0.1;
+const clickTrack = (() => {
+  const n = SR * 12, blocks = Math.ceil(n / BS);
+  const L = new Int16Array(sab(n * 2)), R = new Int16Array(sab(n * 2));
+  for (let i = 0; i < n; i++) {
+    const ph = (i / SR) % CLICK_EVERY;
+    L[i] = R[i] = ph < 0.003 ? Math.round(SCALE * 0.6 * Math.sin(2 * Math.PI * 1500 * ph) * Math.sin(Math.PI * ph / 0.003)) : 0;
+  }
+  const ready = new Uint8Array(sab(blocks)).fill(1);
+  return { n, L, message: { type: 'buffers', totalSamples: n, blockSize: BS, scale: SCALE, mixL: L.buffer, mixR: R.buffer, instL: L.buffer, instR: R.buffer, mixReady: ready.buffer, instReady: ready.buffer } };
+})();
+async function clickProc(semitones) {
+  const p = new Registered();
+  for (let i = 0; i < 400 && !p.wasmReady; i++) await new Promise((r) => setTimeout(r, 25));
+  p.onMessage(clickTrack.message);
+  p.onMessage({ type: 'params', params: { vocalLevel: 0, semitones, gain: 1 } });
+  return p;
+}
+function collect(p, ctxTime, quanta, into) {
+  for (let k = 0; k < quanta; k++) {
+    globalThis.currentTime = ctxTime + k * Q;
+    const L = new Float32Array(128);
+    p.process([], [[L, new Float32Array(128)]]);
+    into.push(L);
+  }
+  return ctxTime + quanta * Q;
+}
+/** When the clicks are heard, in milliseconds from the start of `blocks` (pre-echoes of one click count as that click). */
+function beatsIn(blocks) {
+  const out = new Float32Array(blocks.length * 128); blocks.forEach((b, i) => out.set(b, i * 128));
+  const hop = Math.round(0.005 * SR), env = [];
+  for (let i = 0; i + hop <= out.length; i += hop) { let e = 0; for (let j = 0; j < hop; j++) e += out[i + j] * out[i + j]; env.push(e); }
+  const usual = env.slice().sort((a, b) => b - a)[Math.floor(env.length * 0.02)];
+  const beats = [];
+  for (let i = 1; i < env.length - 1; i++) {
+    if (!(env[i] > usual * 0.2 && env[i] >= env[i - 1] && env[i] > env[i + 1])) continue;
+    if (beats.length && i * 5 - beats[beats.length - 1].t < 30) { if (env[i] > beats[beats.length - 1].e) beats[beats.length - 1] = { t: i * 5, e: env[i] }; } else beats.push({ t: i * 5, e: env[i] });
+  }
+  return beats.map((b) => b.t);
+}
+
+for (const semitones of [3, 0]) {
+  for (const offset of [0.0477, -0.044]) {
+    test(`a clock moved by ${Math.round(offset * 1000)} ms is not heard as a skipped or a late beat (transpose ${semitones})`, async () => {
+      const p = await clickProc(semitones);
+      const mark = sent.length, t0 = 3000, blocks = [];
+      p.onMessage({ type: 'sync', mediaTime: 1.0, ctxTime: t0, rate: 1, playing: true });
+      let t = collect(p, t0, Math.round(2 / Q), blocks);
+      const snaps = p.snaps;
+      // the position reports agree that the video is somewhere else by `offset`
+      for (let k = 0; k < 6; k++) {
+        p.onMessage({ type: 'sync', mediaTime: 1.0 + (t - t0) + offset, ctxTime: t, rate: 1, playing: true, soft: true });
+        t = collect(p, t, Math.round(0.17 / Q), blocks);
+      }
+      assert.equal(p.snaps, snaps + 1, 'the clock is moved, once');
+      assert.ok(Math.abs(p.mediaAt(p.timeline, t) - (1.0 + (t - t0) + offset)) < 0.003, 'and at once: it is where the reports say');
+      t = collect(p, t, Math.round(3.5 / Q), blocks);
+      const beats = beatsIn(blocks);
+      const gaps = beats.slice(1).map((b, i) => b - beats[i]);
+      assert.ok(beats.length > 60, `the clicks are heard (${beats.length})`);
+      assert.ok(gaps.every((g) => g >= 88 && g <= 112), `every beat follows the last by about a tenth of a second (gaps, ms: ${gaps.filter((g) => g < 88 || g > 112).join(' ') || 'all fine'})`);
+      const moved = eventsSince(mark).filter((e) => e.e.startsWith('clock moved'));
+      assert.equal(moved.length, 1);
+      assert.equal(moved[0].gradually, true, 'the debug log says it was taken up gradually');
+      assert.equal(p.easeLeft, 0, 'and it has been taken up in full');
+      if (semitones === 0) {
+        // the shifter was only borrowed: the untouched path is back, bit for bit, at the moved clock
+        assert.equal(p.stretchMix, 0, 'the pitch shifter has left the path again');
+        const at = Math.round(p.mediaAt(p.timeline, t) * SR);
+        globalThis.currentTime = t;
+        const L = new Float32Array(128); p.process([], [[L, new Float32Array(128)]]);
+        let worst = 0; for (let i = 0; i < 128; i++) worst = Math.max(worst, Math.abs(L[i] - clickTrack.L[at + i] / SCALE));
+        assert.ok(worst < 1e-6, `the samples as they are stored, where the clock says (off by ${worst})`);
+      }
+    });
+  }
+}
+
+test('another place altogether is still not eased into: on the untouched path it is there within a block', async () => {
+  const p = await clickProc(0);
+  const blocks = [];
+  p.onMessage({ type: 'sync', mediaTime: 1.0, ctxTime: 3100, rate: 1, playing: true });
+  let t = collect(p, 3100, 200, blocks);
+  p.onMessage({ type: 'sync', mediaTime: 5.0, ctxTime: t, rate: 1, playing: true }); // the player says it is four seconds on
+  assert.equal(p.easeStart, 0);
+  assert.ok(p.snapFrom && p.snapLen === 0, 'a fade over a single block');
+  t = collect(p, t, 2, blocks);
+  assert.equal(p.snapFrom, null);
+  const at = Math.round(p.mediaAt(p.timeline, t) * SR);
+  globalThis.currentTime = t;
+  const L = new Float32Array(128); p.process([], [[L, new Float32Array(128)]]);
+  let worst = 0; for (let i = 0; i < 128; i++) worst = Math.max(worst, Math.abs(L[i] - clickTrack.L[at + i] / SCALE));
+  assert.ok(worst < 1e-6, 'nothing of the old place lingers');
+});
+
+// The same log: after every play and every seek the page's clock ran 43 to 44 ms behind where the
+// event had put it (its own audio output has to start first). Each start is now placed that much
+// earlier, by what the starts before it were seen to need.
+test('after a play or a seek the page clock starts late: that is allowed for, and learnt from the reports that follow', async () => {
+  const p = await clickProc(0);
+  const mark = sent.length;
+  const LAG = 0.0437; // what this machine's page really does
+  assert.equal(p.startLag, 0.04, 'until it has been measured, forty milliseconds are assumed');
+  // a reading taken of a player that is already running is not such a start
+  p.onMessage({ type: 'sync', mediaTime: 2.0, ctxTime: 4000, rate: 1, playing: true });
+  assert.equal(p.timeline.media, 2.0);
+  p.onMessage({ type: 'sync', mediaTime: 2.1, ctxTime: 4000.1, rate: 1, playing: false });
+  run(p, 4000.1, 12);
+  // the player itself starts: play, then 'playing' a few milliseconds later
+  let t0 = 4001;
+  p.onMessage({ type: 'sync', mediaTime: 3.0, ctxTime: t0, rate: 1, playing: true, fresh: true });
+  assert.ok(Math.abs(p.timeline.media - (3.0 - 0.04)) < 1e-9, 'placed where the clock will be, not where the event said');
+  p.onMessage({ type: 'sync', mediaTime: 3.004, ctxTime: t0 + 0.004, rate: 1, playing: true, fresh: true });
+  assert.ok(Math.abs(p.timeline.media - (3.0 - 0.04)) < 1e-9, 'the second event of the same start does not undo that');
+  const snaps = p.snaps;
+  // its clock really runs LAG behind the event; the first reading is taken while it is still getting going
+  const report = (dt, extra = 0) => p.onMessage({ type: 'sync', mediaTime: 3.0 + dt - LAG + extra, ctxTime: t0 + dt, rate: 1, playing: true, soft: true });
+  report(0.05, 0.03); for (let k = 1; k <= 5; k++) report(0.05 + k * 0.17, (k % 2 ? 1 : -1) * 0.001);
+  assert.ok(Math.abs(p.startLag - LAG) < 0.0015, `learnt from the reports that agree with one another (${(p.startLag * 1000).toFixed(1)} ms)`);
+  assert.equal(p.snaps, snaps, 'and four milliseconds are not worth moving the clock for');
+  for (let k = 6; k <= 14; k++) report(0.05 + k * 0.17);
+  assert.ok(Math.abs(p.startLag - LAG) < 0.0015, 'later reports of the same start teach nothing more');
+  // the next start is right from its first sample: a seek, at another speed
+  p.onMessage({ type: 'sync', mediaTime: 4.0, ctxTime: t0 + 3, rate: 1, playing: false });
+  run(p, t0 + 3, 12);
+  t0 += 4;
+  p.onMessage({ type: 'sync', mediaTime: 5.0, ctxTime: t0, rate: 1.25, playing: true, fresh: true });
+  assert.ok(Math.abs(p.timeline.media - (5.0 - p.startLag * 1.25)) < 1e-9, 'in the video\'s own time: at 1.25x it runs a quarter further in the same delay');
+  for (let k = 1; k <= 6; k++) p.onMessage({ type: 'sync', mediaTime: 5.0 + (k * 0.17 - LAG) * 1.25, ctxTime: t0 + k * 0.17, rate: 1.25, playing: true, soft: true });
+  assert.equal(p.snaps, snaps, 'no move of the clock after it');
+  assert.equal(eventsSince(mark).filter((e) => e.e.startsWith('clock moved')).length, 0);
+  // a pause that is not followed by a start teaches nothing, and a paused seek is not a start
+  p.onMessage({ type: 'sync', mediaTime: 6.0, ctxTime: t0 + 2, rate: 1, playing: false, fresh: true });
+  assert.equal(p.timeline.media, 6.0);
+  run(p, t0 + 2, 12);
+});
+
+test('a start lag that is far from the assumed one costs one move of the clock, the first time only', async () => {
+  const p = await clickProc(3);
+  const LAG = 0.12; // headphones on a radio link, say
+  const start = (media, t0) => {
+    p.onMessage({ type: 'sync', mediaTime: media, ctxTime: t0, rate: 1, playing: true, fresh: true });
+    let t = run(p, t0, 4);
+    for (let k = 1; k <= 6; k++) { p.onMessage({ type: 'sync', mediaTime: media + (t - t0) - LAG, ctxTime: t, rate: 1, playing: true, soft: true }); t = run(p, t, Math.round(0.17 / Q)); }
+    p.onMessage({ type: 'sync', mediaTime: media + (t - t0) - LAG, ctxTime: t, rate: 1, playing: false });
+    run(p, t, 12);
+  };
+  const before = p.snaps;
+  start(1.0, 5000);
+  assert.equal(p.snaps, before + 1, 'eighty milliseconds out: the clock is moved');
+  assert.ok(Math.abs(p.startLag - LAG) < 0.002, `and the lag is known from then on (${(p.startLag * 1000).toFixed(1)} ms)`);
+  start(3.0, 5010); start(5.0, 5020);
+  assert.equal(p.snaps, before + 1, 'the starts after it need no move');
+});
+
+test('two reports of the same start, a moment apart, are one start: the later one places it, and no move of the clock is counted', async () => {
+  const p = await clickProc(3);
+  const mark = sent.length;
+  // paused, then a seek: a report taken as of a running player arrives first, the event right after it
+  p.onMessage({ type: 'sync', mediaTime: 2.0, ctxTime: 6000, rate: 1, playing: false });
+  run(p, 6000, 12);
+  const snaps = p.snaps;
+  p.onMessage({ type: 'sync', mediaTime: 60.0, ctxTime: 6001, rate: 1, playing: true });              // not marked: placed where it says
+  assert.equal(p.timeline.media, 60.0);
+  p.onMessage({ type: 'sync', mediaTime: 60.001, ctxTime: 6001.001, rate: 1, playing: true, fresh: true }); // the player's own word, before anything was heard
+  assert.ok(Math.abs(p.timeline.media - (60.001 - p.startLag)) < 1e-9, 'placed anew, the start lag allowed for');
+  assert.equal(p.snaps, snaps, 'not a move of the clock');
+  assert.equal(p.snapFrom, null);
+  assert.ok(p.lagProbe, 'and how late it really started is still read off the reports that follow');
+  run(p, 6001.001, 40);
+  assert.equal(eventsSince(mark).filter((e) => e.e.startsWith('clock moved')).length, 0, 'nothing about it in the debug log');
+  // once it is being heard, a report that far off is a move like any other
+  p.onMessage({ type: 'sync', mediaTime: 60.001 + 40 * Q + 0.05, ctxTime: 6001.001 + 40 * Q, rate: 1, playing: true });
+  assert.equal(p.snaps, snaps + 1);
+  p.onMessage({ type: 'sync', mediaTime: 61, ctxTime: 6002, rate: 1, playing: false });
+  run(p, 6002, 12);
+});

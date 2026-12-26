@@ -17,6 +17,11 @@ const DB_VERSION = 2;
 const STORE = 'tracks';
 const META = 'meta';
 
+import { dlog } from './dlog.js';
+
+/** (debug log) a key without its version prefix: "videoId|mix", "videoId|model|quality" */
+const shortKey = (key) => (typeof key === 'string' ? key.split('|').slice(1).join('|') : String(key));
+
 /** The video a cache key belongs to. */
 export function videoOfKey(key) { return typeof key === 'string' ? key.split('|')[1] || key : String(key); }
 
@@ -76,10 +81,12 @@ export class TrackCache {
   }
 
   async load(key) {
+    const t0 = Date.now();
     try {
       const record = await this._tx('readonly', [STORE], (tx) => tx.objectStore(STORE).get(key));
-      if (!record) return null;
+      if (!record) { dlog('cache', 'read: nothing saved', { key: shortKey(key), ms: Date.now() - t0 }, videoOfKey(key)); return null; }
       for (const [k, v] of Object.entries(record)) if (v instanceof Blob) record[k] = await v.arrayBuffer();
+      dlog('cache', 'read: found', { key: shortKey(key), ms: Date.now() - t0, megabytes: Math.round((record.bytes || 0) / 1e6), complete: record.complete }, videoOfKey(key));
       return record;
     } catch (e) { console.warn('[VocalRemover] cache load failed', e); return null; }
   }
@@ -99,7 +106,7 @@ export class TrackCache {
    * epoch: the cache epoch the record was made for (see the constructor); omitted means now.
    */
   async save(record, epoch = this.epoch) {
-    if (epoch !== this.epoch) return false;
+    if (epoch !== this.epoch) { dlog('cache', 'write refused: the cache was cleared after this audio was made', { key: shortKey(record.key) }, record.videoId); return false; }
     record.updatedAt = Date.now();
     try {
       const stored = {};
@@ -109,8 +116,13 @@ export class TrackCache {
         tx.objectStore(META).put({ key: record.key, bytes: record.bytes || 0, updatedAt: record.updatedAt, videoId: record.videoId, kind: record.kind, complete: !!record.complete });
       }, () => epoch === this.epoch);
       await this.evict(this.limitBytes, record.videoId || videoOfKey(record.key));
+      dlog('cache', 'written', { key: shortKey(record.key), ms: Date.now() - record.updatedAt, megabytes: Math.round((record.bytes || 0) / 1e6), complete: record.complete }, record.videoId);
       return true;
-    } catch (e) { if (!(e && e.cleared)) console.warn('[VocalRemover] cache save failed', e); return false; }
+    } catch (e) {
+      if (e && e.cleared) dlog('cache', 'write refused: the cache was cleared meanwhile', { key: shortKey(record.key) }, record.videoId);
+      else console.warn('[VocalRemover] cache save failed', e);
+      return false;
+    }
   }
 
   /**
@@ -135,6 +147,7 @@ export class TrackCache {
     for (const v of oldestFirst) {
       if (total <= limitBytes) break;
       if (v.id === keepVideo) continue; // the video just saved stays, even if it alone is over the limit
+      dlog('cache', 'over the size limit: the least recently used video is dropped', { megabytes: Math.round(v.bytes / 1e6), records: v.keys.length, totalMegabytes: Math.round(total / 1e6) }, v.id);
       await this._deleteAll(v.keys);
       total -= v.bytes;
     }
@@ -162,7 +175,12 @@ export class TrackCache {
    */
   async clear() {
     this.epoch++;
-    try { await this._tx('readwrite', [STORE, META], (tx) => { tx.objectStore(STORE).clear(); tx.objectStore(META).clear(); }); return true; } catch (e) { console.warn('[VocalRemover] cache clear failed', e); return false; }
+    const t0 = Date.now();
+    try {
+      await this._tx('readwrite', [STORE, META], (tx) => { tx.objectStore(STORE).clear(); tx.objectStore(META).clear(); });
+      dlog('cache', 'emptied', { ms: Date.now() - t0, generation: this.epoch });
+      return true;
+    } catch (e) { console.warn('[VocalRemover] cache clear failed', e); return false; }
   }
 
   /** Is a finished instrumental saved under this key? Read from the small `meta` store only. */

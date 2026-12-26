@@ -79,7 +79,7 @@ test('Clear cache goes through the service worker, and the page starts its sessi
   const code = stripComments(content);
   assert.match(code, /chrome\.runtime\.sendMessage\(\{ type: 'clear-cache' \}\)/);
   assert.doesNotMatch(code, /sendToEngine\(\{ type: 'clear-cache' \}\)/, 'not over the port');
-  assert.match(code, /case 'cache-cleared':\s*if \(S\.sessionActive\) restartSession\(/, 'a page told so by the engine starts over, every time it is told');
+  assert.match(code, /case 'cache-cleared':\s*(?:say\([^\n]*\);\s*)?if \(S\.sessionActive\) restartSession\(/, 'a page told so by the engine starts over, every time it is told');
   // A second clear moments after the first drops the session the first one's restart had just
   // made. A "restarted a moment ago" guard ignored the engine saying so, and the tab was left on
   // a session that no longer existed.
@@ -95,7 +95,7 @@ test('every position report says whether the page is silenced for the engine', (
   const sync = content.slice(content.indexOf('function sendSync('), content.indexOf('function attachVideo('));
   assert.match(sync, /takeover: pageSilenced\(\)/);
   assert.match(content, /const pageSilenced = \(\) => S\.takeover && S\.pageTakeover;/, 'silent for the engine only when asked for and confirmed');
-  assert.match(content, /if \(m\.t === 'vol'\) \{ if \(!freshReport\(m\)\) return; S\.pageTakeover = !!m\.takeover;/, "taken from the page-world hook's report, each once");
+  assert.match(content, /if \(m\.t === 'vol'\) \{\s*if \(!freshReport\(m\)\) return;[\s\S]{0,300}?S\.pageTakeover = !!m\.takeover;/, "taken from the page-world hook's report, each once");
   assert.match(content, /document\.addEventListener\('vrx-hook-report'/, 'which also arrives as a DOM event, inside the task that silenced the page');
   assert.match(content, /cmdHookNow\(\{ t: 'takeover', on \}\)/, 'and the command goes the same way');
 });
@@ -110,7 +110,7 @@ test('a repeated takeover request reaches the hook unless it is already in effec
 });
 
 test('a page displaced by another tab on the same video says so and offers Retry', () => {
-  assert.match(stripComments(content), /case 'displaced':\s*failSession\(/);
+  assert.match(stripComments(content), /case 'displaced':\s*(?:say\([^\n]*\);\s*)?failSession\(/);
 });
 
 // The wait for eight seconds of buffer let the original play on after every reload of a track
@@ -126,7 +126,7 @@ test('a finished track the engine already holds does not wait for the player to 
 
 test('a navigation that ends where it began starts the session again', () => {
   assert.match(content, /addEventListener\('yt-navigate-start'[^\n]*S\.navStoppedAt = Date\.now\(\)/);
-  assert.match(content, /if \(S\.navStoppedAt && S\.settings\.enabled && !S\.sessionActive && currentVideoId\(\) && \(navigationFinished \|\| Date\.now\(\) - S\.navStoppedAt > 5000\)\) startSession\(\);/);
+  assert.match(content, /if \(S\.navStoppedAt && S\.settings\.enabled && !S\.sessionActive && currentVideoId\(\) && \(navigationFinished \|\| Date\.now\(\) - S\.navStoppedAt > 5000\)\) \{ say\([^\n]*\); startSession\(\); \}/);
 });
 
 test("the helper's events travel in the same queue as its audio, so 'ended' cannot overtake the last segments", () => {
@@ -136,9 +136,41 @@ test("the helper's events travel in the same queue as its audio, so 'ended' cann
 
 test('the scripts the page script depends on are loaded before it', () => {
   const iso = manifest.content_scripts.find((cs) => cs.js.includes('src/content/content.js'));
-  for (const dep of ['src/shared/ranges.js', 'src/shared/gate.js', 'src/shared/echo.js', 'src/shared/base64.js', 'src/content/ui.js']) {
+  for (const dep of ['src/shared/ranges.js', 'src/shared/gate.js', 'src/shared/echo.js', 'src/shared/log.js', 'src/shared/base64.js', 'src/content/ui.js']) {
     assert.ok(iso.js.includes(dep), dep + ' is listed');
     assert.ok(iso.js.indexOf(dep) < iso.js.indexOf('src/content/content.js'), dep + ' comes first');
   }
   assert.match(content, /globalThis\.VRX\.echo\.createEchoFilter\(\)/);
+});
+
+test('the debug log is loaded wherever it is used, and the popup can hand it over', () => {
+  const offscreen = readFileSync(new URL('../offscreen.html', import.meta.url), 'utf8');
+  const popup = readFileSync(new URL('../popup.html', import.meta.url), 'utf8');
+  assert.ok(offscreen.indexOf('src/shared/log.js') > 0 && offscreen.indexOf('src/shared/log.js') < offscreen.indexOf('src/offscreen/offscreen.js'), 'the engine page loads it before the engine');
+  assert.ok(popup.indexOf('src/shared/log.js') > 0 && popup.indexOf('src/shared/log.js') < popup.indexOf('"popup.js"'), 'the popup loads it before its script');
+  assert.match(popup, /id="copy-log"/);
+  assert.match(popup, /id="save-log"/);
+  const popupJs = readFileSync(new URL('../popup.js', import.meta.url), 'utf8');
+  assert.match(popupJs, /type: 'engine-debug-log'/, 'the popup asks the engine');
+  assert.match(popupJs, /type: 'page-debug-log'/, 'and the tab it is opened on');
+  // the page passes its lines to the engine, and answers the popup itself
+  assert.match(content, /port\.postMessage\(\{ type: 'log', entries: batch \}\)/);
+  assert.match(content, /msg\.type !== 'page-debug-log'/);
+  // no new permission was needed for any of it
+  assert.deepEqual(manifest.permissions, ['offscreen', 'storage']);
+});
+
+test('the background fetch starts with the way that works, and a pause does not restart its wait', () => {
+  const code = stripComments(content);
+  assert.match(code, /S\.helperLadder = globalThis\.VRX\.gate\.helperOrder\(HELPER_STAGES, \{ videoId: globalThis\.VRX\.gate\.helperVideoTag\(S\.videoId\), worked: S\.helperWorked, hint: S\.helperHint \}\)/);
+  assert.doesNotMatch(code, /helperHintAfter\([^)]*videoId: S\.videoId/, 'what is kept across page loads names the video by a tag, not by its id');
+  assert.match(code, /const kind = S\.helperLadder\[stage\];/);
+  assert.match(code, /globalThis\.VRX\.gate\.helperHintAfter\(HELPER_STAGES, S\.helperHint,/);
+  assert.match(code, /chrome\.storage\.local\.get\(\['settings', 'helperHint'\]\)/, 'what was learnt is read back with the settings');
+  const check = code.slice(code.indexOf('function checkHelper()'), code.indexOf('function helperDelivers()'));
+  assert.match(check, /if \(S\.helperThrottled\) return;/, 'paused at our request: that time is not counted');
+  assert.doesNotMatch(check, /h\.started = now/, 'and the wait is not started over');
+  assert.match(check, /globalThis\.VRX\.gate\.helperVerdict\(h\)/);
+  // the engine says when the helper's audio (not merely a sign of life) arrives; that is what is remembered
+  assert.match(code, /case 'embed-progress':[^\n]*if \(m\.audio\) helperDelivers\(\);/);
 });

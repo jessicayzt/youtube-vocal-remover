@@ -6,6 +6,21 @@ const OFFSCREEN_URL = 'offscreen.html';
 const CACHE_DB = 'vrx-cache'; // the engine's IndexedDB (see src/offscreen/cache.js)
 let creating = null;
 
+// The debug log (src/shared/log.js) lives in the engine's document: this worker is shut down
+// after half a minute of idleness and remembers nothing. Its lines are sent there; with no
+// engine running they only reach this worker's own console.
+const LOG_ORIGIN = 'w' + Date.now().toString(36).slice(-5); // one run of this worker
+let logSeq = 0;
+function note(m, d) {
+  try {
+    const entry = { t: Date.now(), o: LOG_ORIGIN, n: ++logSeq, s: 'worker', m };
+    if (d) entry.d = d;
+    console.debug('[VocalRemover worker]', m, d || '');
+    const sent = chrome.runtime.sendMessage({ type: 'engine-log', entries: [entry] });
+    if (sent && typeof sent.catch === 'function') sent.catch(() => {});
+  } catch (e) { /* a log line never breaks what it describes */ }
+}
+
 async function hasOffscreenDocument() {
   const contexts = await chrome.runtime.getContexts({
     contextTypes: ['OFFSCREEN_DOCUMENT'],
@@ -17,6 +32,7 @@ async function hasOffscreenDocument() {
 async function ensureOffscreenDocument() {
   if (await hasOffscreenDocument()) return;
   if (!creating) {
+    const t0 = Date.now();
     creating = chrome.offscreen.createDocument({
       url: OFFSCREEN_URL,
       // WORKERS/BLOBS keep the document alive indefinitely (AUDIO_PLAYBACK alone would be
@@ -26,7 +42,7 @@ async function ensureOffscreenDocument() {
     }).catch((e) => {
       // Another caller may have created it in the meantime.
       if (!String(e).includes('Only a single offscreen document')) throw e;
-    }).finally(() => { creating = null; });
+    }).finally(() => { creating = null; note('the engine\'s document was created', { ms: Date.now() - t0 }); });
   }
   await creating;
 }
@@ -40,14 +56,17 @@ async function ensureOffscreenDocument() {
  */
 async function clearCache() {
   if (await hasOffscreenDocument()) {
+    note('Clear cache: passed to the engine');
     const res = await chrome.runtime.sendMessage({ type: 'engine-clear-cache' });
+    note('Clear cache: the engine answered', res ? { ok: res.ok, videos: res.videos, error: res.error } : { answer: 'none' });
     return res || { ok: false, error: 'the audio engine did not answer' };
   }
   return new Promise((resolve) => {
+    const done = (r) => { note('Clear cache: no engine is running; the cache database was deleted', r); resolve(r); };
     const req = indexedDB.deleteDatabase(CACHE_DB);
-    req.onsuccess = () => resolve({ ok: true, videos: 0 });
-    req.onerror = () => resolve({ ok: false, error: String(req.error && req.error.message || req.error) });
-    req.onblocked = () => resolve({ ok: false, error: 'the cache is in use' });
+    req.onsuccess = () => done({ ok: true, videos: 0 });
+    req.onerror = () => done({ ok: false, error: String(req.error && req.error.message || req.error) });
+    req.onblocked = () => done({ ok: false, error: 'the cache is in use' });
   });
 }
 
@@ -57,9 +76,51 @@ async function clearCache() {
  * very thing the page is trying to put off.
  */
 async function trackStatus(msg) {
-  if (!(await hasOffscreenDocument())) return { ready: false, where: null };
+  if (!(await hasOffscreenDocument())) {
+    // No engine yet (the browser or the extension has just started). The answer is on disk, and
+    // reading the cache's small index needs no engine: answered "no" here, a finished track waited
+    // for eight seconds of buffered video like one that had to be fetched and processed from scratch.
+    const saved = await savedComplete(`${CACHE_VERSION}|${msg.videoId}|${msg.modelId}|${msg.quality}`);
+    note('a page asked whether this track is at hand, with no engine running: ' + (saved ? 'yes, on disk' : 'no'), { video: msg.videoId });
+    return { ready: saved, where: saved ? 'disk' : null };
+  }
   const res = await chrome.runtime.sendMessage({ type: 'engine-track-status', videoId: msg.videoId, modelId: msg.modelId, quality: msg.quality });
   return res || { ready: false, where: null };
+}
+
+const CACHE_VERSION = 'v8'; // the same as in src/offscreen/session.js (a test holds the two together)
+const CACHE_META = 'meta';  // the cache's index: one small record per saved track (see src/offscreen/cache.js)
+
+/** Is a finished track saved under this key? Looked up straight in the cache's index; the database is never created for it. */
+function savedComplete(key) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(!!v); } };
+    setTimeout(() => done(false), 1000);
+    try {
+      const listing = typeof indexedDB.databases === 'function' ? indexedDB.databases() : null;
+      Promise.resolve(listing).then((dbs) => {
+        try {
+        if (dbs && !dbs.some((d) => d && d.name === CACHE_DB)) { done(false); return; } // nothing has ever been saved
+        const req = indexedDB.open(CACHE_DB);
+        // it did not exist after all: back out, so that looking does not leave an empty database behind
+        req.onupgradeneeded = () => { try { req.transaction.abort(); } catch (e) { /* ignore */ } };
+        req.onerror = () => done(false);
+        req.onblocked = () => done(false);
+        req.onsuccess = () => {
+          const db = req.result;
+          const close = () => { try { db.close(); } catch (e) { /* ignore */ } }; // never left open: it would hold up a later clear
+          try {
+            if (!db.objectStoreNames.contains(CACHE_META)) { close(); done(false); return; }
+            const get = db.transaction(CACHE_META, 'readonly').objectStore(CACHE_META).get(key);
+            get.onsuccess = () => { const m = get.result; close(); done(m && m.complete); };
+            get.onerror = () => { close(); done(false); };
+          } catch (e) { close(); done(false); }
+        };
+        } catch (e) { done(false); }
+      }, () => done(false));
+    } catch (e) { done(false); }
+  });
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -109,6 +170,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     chrome.tabs.create({ url: msg.url, active: false, index: opener ? opener.index + 1 : undefined, windowId: opener ? opener.windowId : undefined })
       .then(async (tab) => {
         await updateHelpers((map) => { map[tab.id] = opener ? opener.id : null; });
+        note('a background tab was opened to fetch the audio', { tab: tab.id, forTab: opener ? opener.id : null });
         try { await chrome.tabs.update(tab.id, { muted: true }); } catch (e) { /* ignore */ }
         sendResponse({ ok: true, tabId: tab.id });
       }, (e) => sendResponse({ ok: false, error: String(e) }));
@@ -116,6 +178,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === 'close-helper') {
     updateHelpers((map) => { delete map[msg.tabId]; }).catch(() => {});
+    note('the background fetch tab is closed', { tab: msg.tabId });
     chrome.tabs.remove(msg.tabId).then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
     return true;
   }
@@ -125,7 +188,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   updateHelpers((map) => {
     if (tabId in map) { delete map[tabId]; return; } // a helper itself went away
     for (const [helperId, openerId] of Object.entries(map)) {
-      if (openerId === tabId) { delete map[helperId]; chrome.tabs.remove(Number(helperId)).catch(() => {}); }
+      if (openerId === tabId) { delete map[helperId]; note('a YouTube tab closed: its background fetch tab is closed too', { tab: Number(helperId) }); chrome.tabs.remove(Number(helperId)).catch(() => {}); }
     }
   }).catch(() => {});
 });

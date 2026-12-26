@@ -166,9 +166,13 @@
     if (dropped) post({ t: 'discontinuity', key: info.key });
   }
 
+  // (debug log) how much of the player's media this frame has seen go by: a helper whose player
+  // runs while these stay at zero is one whose audio does not pass through this thread
+  let sourceBuffersSeen = 0, appendCalls = 0, audioAppendCalls = 0;
   const origAddSB = MediaSource.prototype.addSourceBuffer;
   MediaSource.prototype.addSourceBuffer = function (mime) {
     const sb = origAddSB.call(this, mime);
+    sourceBuffersSeen++;
     try {
       let mi = msInfo.get(this);
       if (!mi) { mi = { id: ++msCounter, sbCount: 0 }; msInfo.set(this, mi); }
@@ -187,9 +191,11 @@
   const origAppend = SourceBuffer.prototype.appendBuffer;
   SourceBuffer.prototype.appendBuffer = function (data) {
     const result = origAppend.call(this, data);
+    appendCalls++;
     try {
       const info = sbInfo.get(this);
       if (info && info.isAudio) {
+        audioAppendCalls++;
         const i = info.appends++;
         // A new initialization segment starts a new media in this buffer (the next video of a
         // playlist, or a format change): what was kept for the previous one is dropped, unsent, so
@@ -289,6 +295,9 @@
     try { document.dispatchEvent(new CustomEvent('vrx-hook-report', { detail: JSON.stringify(Object.assign({ __vrx: true }, msg)) })); } catch (e) { /* the message below still goes */ }
     post(msg);
   }
+  // A line for the extension's debug log (the content script keeps it; see src/shared/log.js).
+  // `details` is a function, so that nothing it looks at can break the caller.
+  const note = (m, details) => { let d; try { d = details ? details() : undefined; } catch (e) { d = undefined; } try { report({ t: 'log', m, d }); } catch (e) { /* ignore */ } };
   // `takeover` rides along with the volume: this is how the engine learns that the page really
   // is silent now (or has its audio back). It opens its own gain only then; opening it when it
   // asked, the two were heard together for as long as the request took to get here.
@@ -328,6 +337,7 @@
     });
     // moved here while we hold the audio: this element is silenced like the one before it
     if (takeover) { try { applyingVolume = true; volDesc.set.call(video, 0); } catch (e) { /* ignore */ } finally { applyingVolume = false; } }
+    note('watching the player element\'s volume', () => ({ volume: shadowed.volume, muted: shadowed.muted, silencedAtOnce: takeover, mainElement: video.classList.contains('html5-main-video') }));
     reportVolume();
   }
   function removeShadow() {
@@ -336,8 +346,10 @@
     shadowed = null; // first: the element's own values are put back below, and that must not be taken for a stray change to undo
     try { delete video.volume; delete video.muted; } catch (e) { /* ignore */ }
     try { applyingVolume = true; volDesc.set.call(video, volume); mutedDesc.set.call(video, muted); } catch (e) { /* ignore */ } finally { applyingVolume = false; }
+    note('no longer watching the player element; its own volume is back', () => ({ volume, muted }));
   }
   function setTakeover(on) {
+    const was = takeover;
     takeover = !!on;
     // nothing to silence (no player element yet): the engine must not take the page for silent
     if (!shadowed) { report({ t: 'takeover-state', on: false }); return; }
@@ -347,6 +359,7 @@
       if (takeover) volDesc.set.call(video, 0);
       else { volDesc.set.call(video, volume); mutedDesc.set.call(video, muted); }
     } catch (e) { /* ignore */ } finally { applyingVolume = false; }
+    if (was !== takeover) note(takeover ? 'page silenced (element volume set to 0)' : 'page audio restored', () => ({ elementVolumeNow: volDesc.get.call(video), personsVolume: volume, muted, paused: video.paused, at: video.currentTime }));
     // the engine's output gain follows the user's volume, so re-state it whenever we take over
     reportVolume();
   }
@@ -359,7 +372,10 @@
     if (takeover) {
       // something (the page, another extension) changed the element while we own the audio
       const real = volDesc.get.call(shadowed.video);
-      if (real !== 0) { try { applyingVolume = true; volDesc.set.call(shadowed.video, 0); } catch (err) { /* ignore */ } finally { applyingVolume = false; } }
+      if (real !== 0) {
+        note('something raised the element\'s volume while the engine holds the audio: silenced again', () => ({ was: real }));
+        try { applyingVolume = true; volDesc.set.call(shadowed.video, 0); } catch (err) { /* ignore */ } finally { applyingVolume = false; }
+      }
     } else {
       shadowed.volume = volDesc.get.call(shadowed.video);
       shadowed.muted = mutedDesc.get.call(shadowed.video);
@@ -552,7 +568,26 @@
         }
         // the whole track is buffered (so captured), or the player reached the end on its own
         const complete = !ad && Number.isFinite(duration) && duration > 0 && (fetchedTo >= duration - 0.5 || video.ended);
-        post({ t: 'embed', event: complete ? 'ended' : 'progress', currentTime: video.currentTime, duration, buffered, fetchedTo, rate: video.playbackRate, paused: video.paused, readyState: video.readyState, ad, networkState: video.networkState });
+        // (debug log) what this player is doing, for the case where it is alive and delivers nothing
+        const diag = {};
+        try {
+          diag.state = player && typeof player.getPlayerState === 'function' ? player.getPlayerState() : null;
+          diag.source = video.srcObject ? 'object (media source handed over from a worker)' : /^blob:/.test(video.currentSrc || '') ? 'blob' : video.currentSrc ? 'url' : 'none';
+          diag.appends = appendCalls; diag.audioAppends = audioAppendCalls; diag.sourceBuffers = sourceBuffersSeen; diag.kicks = kicks;
+          diag.autoplay = document.featurePolicy && typeof document.featurePolicy.allowsFeature === 'function' ? document.featurePolicy.allowsFeature('autoplay') : null;
+          // still nothing loaded after a while: what the page shows (an error, a play button) says why
+          if (video.readyState === 0 && Date.now() - started > 6000) {
+            diag.text = (err || (player && player.innerText) || '').replace(/\s+/g, ' ').trim().slice(0, 100) || '(no text)';
+            const button = document.querySelector('.ytp-large-play-button');
+            diag.playButton = button ? (button.offsetWidth > 0 && button.offsetHeight > 0 ? 'shown' : 'hidden') : 'none';
+            diag.pageVisible = document.visibilityState;
+            diag.frame = window.innerWidth + 'x' + window.innerHeight;
+            let data = null;
+            try { data = player && typeof player.getVideoData === 'function' ? player.getVideoData() : null; } catch (e) { /* ignore */ }
+            diag.playerKnowsVideo = !!(data && data.video_id);
+          }
+        } catch (e) { /* diagnostics only */ }
+        post({ t: 'embed', event: complete ? 'ended' : 'progress', currentTime: video.currentTime, duration, buffered, fetchedTo, rate: video.playbackRate, paused: video.paused, readyState: video.readyState, ad, networkState: video.networkState, ...diag });
         if (complete) { finished = true; try { if (player && typeof player.pauseVideo === 'function') player.pauseVideo(); } catch (e) { /* ignore */ } }
       } else {
         // no video element yet: try to start the player and report what the page looks like

@@ -8,7 +8,8 @@ const SRC = readFileSync(new URL('../src/background.js', import.meta.url), 'utf8
 
 /** One browser session: what survives a restart of the worker lives here. */
 function browser() {
-  return { offscreen: false, session: {}, toEngine: [], engineAnswers: {}, removedTabs: [], deletedDatabases: [], nextTabId: 100 };
+  // disk: what the cache's index holds (key -> record), or null when the cache database does not exist
+  return { offscreen: false, session: {}, toEngine: [], logged: [], engineAnswers: {}, removedTabs: [], deletedDatabases: [], nextTabId: 100, disk: null, dbOpens: 0, dbOpen: 0 };
 }
 /** Start (or restart) the worker in that browser. */
 function startWorker(b) {
@@ -19,7 +20,8 @@ function startWorker(b) {
       getContexts: async () => (b.offscreen ? [{}] : []),
       onMessage: { addListener: (f) => listeners.message.push(f) },
       onInstalled: { addListener() {} },
-      sendMessage: async (m) => { b.toEngine.push(m); return b.engineAnswers[m.type]; },
+      // the worker's own debug-log lines go to the engine too; kept apart from what it asks of it
+      sendMessage: async (m) => { if (m && m.type === 'engine-log') { b.logged.push(...m.entries); return undefined; } b.toEngine.push(m); return b.engineAnswers[m.type]; },
     },
     offscreen: { createDocument: async () => { b.offscreen = true; }, closeDocument: async () => { b.offscreen = false; } },
     tabs: {
@@ -33,7 +35,32 @@ function startWorker(b) {
       onChanged: { addListener() {} },
     },
   };
-  const indexedDB = { deleteDatabase(name) { const req = {}; setTimeout(() => { b.deletedDatabases.push(name); if (req.onsuccess) req.onsuccess(); }, 0); return req; } };
+  const indexedDB = {
+    deleteDatabase(name) { const req = {}; setTimeout(() => { b.deletedDatabases.push(name); if (req.onsuccess) req.onsuccess(); }, 0); return req; },
+    // the cache database as the engine leaves it: an index store `meta`, read here without an engine
+    databases: async () => (b.disk ? [{ name: 'vrx-cache', version: 2 }] : []),
+    open(name) {
+      b.dbOpens++;
+      const req = {};
+      setTimeout(() => {
+        if (!b.disk) { // opening a database that does not exist would create it: the worker has to back out
+          let aborted = false;
+          req.transaction = { abort() { aborted = true; } };
+          if (req.onupgradeneeded) req.onupgradeneeded();
+          if (aborted) { if (req.onerror) req.onerror(); return; }
+          b.disk = {}; // (it did not back out: an empty database now exists)
+        }
+        b.dbOpen++;
+        req.result = {
+          objectStoreNames: { contains: (s) => s === 'meta' },
+          close() { b.dbOpen--; },
+          transaction: () => ({ objectStore: () => ({ get(key) { const g = {}; setTimeout(() => { g.result = b.disk[key]; if (g.onsuccess) g.onsuccess(); }, 0); return g; } }) }),
+        };
+        if (req.onsuccess) req.onsuccess();
+      }, 0);
+      return req;
+    },
+  };
   vm.runInContext(SRC, vm.createContext({ chrome, indexedDB, console, setTimeout, Promise, structuredClone, Object, Number, String }));
   // answers are made in the worker's own realm: copied, so they compare as plain objects here
   const plain = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
@@ -71,7 +98,7 @@ test('an engine that does not answer is reported, not taken for success', async 
   assert.equal(res.ok, false);
 });
 
-test('whether a finished track is at hand is asked of a running engine only', async () => {
+test('whether a finished track is at hand is asked of a running engine, and no engine is started for it', async () => {
   const b = browser();
   const w = startWorker(b);
   assert.deepEqual(await w.send({ type: 'track-status', videoId: 'v', modelId: 'inst_hq_5', quality: 'high' }), { ready: false, where: null });
@@ -106,4 +133,50 @@ test('a helper that closes itself is forgotten, and closing its opener later clo
   assert.deepEqual(await w.send({ type: 'close-helper', tabId: 101 }), { ok: true });
   await new Promise((r) => setTimeout(r, 5));
   assert.deepEqual(JSON.parse(JSON.stringify(b.session.helperTabs)), {});
+});
+
+test('what the worker does about Clear cache is noted for the debug log, which the engine keeps', async () => {
+  const b = browser();
+  b.offscreen = true;
+  b.engineAnswers['engine-clear-cache'] = { ok: true, videos: 1 };
+  const w = startWorker(b);
+  await w.send({ type: 'clear-cache' });
+  const said = b.logged.map((e) => e.m);
+  assert.deepEqual(said, ['Clear cache: passed to the engine', 'Clear cache: the engine answered']);
+  assert.ok(b.logged.every((e) => e.s === 'worker' && Number.isFinite(e.t) && /^w/.test(e.o)));
+  assert.deepEqual(b.logged.map((e) => e.n), [1, 2], 'numbered within this run of the worker');
+  assert.deepEqual(JSON.parse(JSON.stringify(b.logged[1].d)), { ok: true, videos: 1 });
+});
+
+// From a debug log: after the extension was reloaded, a video whose finished track was on disk
+// was told "not at hand" (no engine was running to ask), and waited for eight seconds of buffered
+// video like one that had to be fetched and processed from scratch.
+test('with no engine running, a finished track on disk is found in the cache index', async () => {
+  const b = browser();
+  b.disk = {
+    'v8|vidDONE|inst_hq_5|high': { key: 'v8|vidDONE|inst_hq_5|high', complete: true },
+    'v8|vidHALF|inst_hq_5|high': { key: 'v8|vidHALF|inst_hq_5|high', complete: false },
+  };
+  const w = startWorker(b);
+  assert.deepEqual(await w.send({ type: 'track-status', videoId: 'vidDONE', modelId: 'inst_hq_5', quality: 'high' }), { ready: true, where: 'disk' });
+  assert.deepEqual(await w.send({ type: 'track-status', videoId: 'vidHALF', modelId: 'inst_hq_5', quality: 'high' }), { ready: false, where: null }, 'half a track still has to be fetched and processed');
+  assert.deepEqual(await w.send({ type: 'track-status', videoId: 'vidDONE', modelId: 'inst_hq_3', quality: 'high' }), { ready: false, where: null }, 'another model is another track');
+  assert.deepEqual(await w.send({ type: 'track-status', videoId: 'vidNONE', modelId: 'inst_hq_5', quality: 'high' }), { ready: false, where: null });
+  assert.equal(b.offscreen, false, 'and still no engine was started');
+  assert.equal(b.dbOpen, 0, 'the database is not left open: that would hold up a later Clear cache');
+});
+
+test('looking for a track never creates the cache database', async () => {
+  const b = browser(); // nothing was ever saved: there is no database
+  const w = startWorker(b);
+  assert.deepEqual(await w.send({ type: 'track-status', videoId: 'v', modelId: 'inst_hq_5', quality: 'high' }), { ready: false, where: null });
+  assert.equal(b.dbOpens, 0, 'it is not even opened when the browser says it does not exist');
+  assert.equal(b.disk, null);
+});
+
+test('the worker and the engine agree on the version of the cache they read', () => {
+  const session = readFileSync(new URL('../src/offscreen/session.js', import.meta.url), 'utf8');
+  const ofEngine = /export const CACHE_VERSION = '([^']+)'/.exec(session)[1];
+  const ofWorker = /const CACHE_VERSION = '([^']+)'/.exec(SRC)[1];
+  assert.equal(ofWorker, ofEngine);
 });

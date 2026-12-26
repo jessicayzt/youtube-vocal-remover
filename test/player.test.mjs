@@ -91,3 +91,34 @@ test('a start-up that hangs is replaced, and the abandoned one cannot take over 
   delete globalThis.AudioContext; delete globalThis.AudioWorkletNode; delete globalThis.chrome;
 });
 
+// From a debug log: after every play and every seek the page's clock started 43 to 44 ms late, and
+// the playback thread moved its own a second later. It has to be told which reports are the
+// player itself starting (it then allows for that), and which are readings of a player that runs.
+test('the playback thread is told which position reports are the player starting or carrying on', () => {
+  const p = new Player();
+  const session = {};
+  const posted = [];
+  p.ready = true; p.bound = session;
+  p.ctx = { currentTime: 10, baseLatency: 0.02, outputLatency: 0.06, getOutputTimestamp: () => ({ contextTime: 0, performanceTime: 0 }) };
+  p.node = { port: { postMessage: (m) => posted.push(m) } };
+  const send = (reason, playing = true) => { p.sync(session, { mediaTime: 12.5, wall: Date.now(), rate: 1, playing, reason }); return posted[posted.length - 1]; };
+  for (const reason of ['play', 'playing', 'seeked']) {
+    const m = send(reason);
+    assert.equal(m.fresh, true, reason);
+    assert.equal(m.soft, false, reason);
+    assert.equal(m.mediaTime, 12.5, 'the position goes over as the page gave it');
+  }
+  for (const reason of ['start', 'state', 'element', 'resync', 'ratechange', 'pause', 'seeking', 'waiting', 'stop']) assert.equal(send(reason).fresh, false, reason);
+  for (const reason of ['timeupdate', 'tick']) { const m = send(reason); assert.equal(m.soft, true, reason); assert.equal(m.fresh, false, reason); }
+  // A later log: after a seek a periodic report reaches the engine just before 'seeked' does, and
+  // is the first to find the video playing. That report is the player starting too -- it was
+  // taken for a reading of a running player, and the event then moved the clock by the start lag.
+  const first = (reason, playing = true) => { p.sync(session, { mediaTime: 12.5, wall: Date.now(), rate: 1, playing, reason, started: true }); return posted[posted.length - 1]; };
+  let m = first('timeupdate');
+  assert.equal(m.fresh, true, 'the first report to find it playing again');
+  assert.equal(m.soft, false, 'is not weighed with the periodic ones: it starts playback');
+  assert.equal(first('stalled').fresh, true, 'whatever made the page send it');
+  for (const reason of ['start', 'state', 'element', 'resync', 'tick']) assert.equal(first(reason).fresh, false, reason + ': a reading taken at a moment of our own choosing, of a player that may have been running a while');
+  assert.equal(first('tick').soft, true);
+  assert.equal(first('pause', false).fresh, false, 'nothing starts on a report that it is not playing');
+});

@@ -82,6 +82,106 @@
     return 'inst-quiet';
   }
 
+  // ------------------------------------------------------------------ the background fetch
+  // A hidden second player fetches the whole track ahead of playback. There are several ways of
+  // running one (see HELPER_STAGES in content.js), tried in order; which of them work depends on
+  // the video and on the machine.
+  const HELPER_HINT_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
+
+  /**
+   * The order to try them in for `videoId`.
+   *   stages: every way, in the default order (the first carries none of the account's cookies)
+   *   worked: { videoId, kind } what delivered audio in this tab, or null
+   *   hint:   { kind, videoId, count, at } what is remembered across page loads, or null
+   * The way that delivered for this very video goes first: starting over (Clear cache, a
+   * reload, Retry) used to walk through the ways that had already failed, half a minute each,
+   * while the panel sat on "waiting for more audio". So does a way that several videos in a row
+   * have needed -- for a few days, after which the default order is tried again.
+   */
+  function helperOrder(stages, { videoId = null, worked = null, hint = null, now = Date.now(), maxAgeMs = HELPER_HINT_MAX_AGE_MS } = {}) {
+    let first = null;
+    if (worked && worked.videoId === videoId && stages.includes(worked.kind)) first = worked.kind;
+    else if (hint && stages.includes(hint.kind)) {
+      if (hint.videoId === videoId) first = hint.kind;
+      else if (hint.count >= 2 && now - hint.at < maxAgeMs) first = hint.kind;
+    }
+    if (!first || first === stages[0]) return stages.slice();
+    return [first, ...stages.filter((kind) => kind !== first)];
+  }
+
+  /**
+   * What to remember once the way `kind` has delivered audio for `videoId`: the new hint, or
+   * null when there is nothing to remember (the first way works).
+   *   fromTheTop: the default order was followed, so every way before `kind` was tried and failed
+   * `count` is the number of videos in a row that needed this way; `at` is when the ways before
+   * it were last seen to fail, which is what the hint's age is counted from.
+   */
+  function helperHintAfter(stages, hint, { kind, videoId, fromTheTop, now = Date.now() }) {
+    if (kind === stages[0]) return null;
+    const same = !!hint && hint.kind === kind;
+    if (!fromTheTop) return same ? { ...hint, videoId } : { kind, videoId, count: 1, at: now };
+    const count = same ? (hint.videoId === videoId ? hint.count : hint.count + 1) : 1;
+    return { kind, videoId, count: Math.min(count, 9), at: now };
+  }
+
+  /**
+   * A short tag standing for a video in what is remembered across page loads: enough to know
+   * the same video again, without writing the video's id into the extension's storage.
+   */
+  function helperVideoTag(videoId) {
+    let h = 0x811c9dc5;
+    const s = String(videoId);
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+    return h.toString(36);
+  }
+
+  /**
+   * Has this helper failed? Returns the reason, or null.
+   *   h: { alive, progress, ended, activeMs, quietMs }
+   * activeMs is the time it has had to work in -- time it spent paused at our request (the
+   * watched video was rebuffering) does not count -- and quietMs the part of that since it last
+   * delivered anything. Counted from the clock instead, every pause started the wait over: each
+   * seek in the watched video gave a helper that would never start another half minute.
+   */
+  function helperVerdict(h) {
+    if (!h || h.ended) return null;
+    if (!h.alive && h.activeMs > 15000) return 'the helper player page never loaded';
+    // `inert`: every attempt to start it has been made and it has not so much as picked a source
+    // (see helperInert). Waiting out the half minute changed nothing in any debug log there is,
+    // and with two such ways tried first it kept a new video a minute from its background fetch.
+    if (h.alive && !h.progress && h.inert && h.activeMs > HELPER_INERT_MS) return 'the helper player did not start';
+    if (h.alive && !h.progress && h.activeMs > 30000) return 'the helper player did not start';
+    if (h.progress && h.quietMs > 45000) return 'the helper player stopped delivering audio';
+    return null;
+  }
+
+  const HELPER_INERT_MS = 12000;
+  const HELPER_PLAY_ATTEMPTS = 20; // what the hidden player's driver makes before it stops trying (hook.js)
+
+  /**
+   * What a hidden player reports about itself (hook.js): has it been asked to play as often as
+   * it is going to be, and still has no source at all -- not loading, not stalled, nothing chosen?
+   * That is a player that will not start, as opposed to one that is slow.
+   */
+  function helperInert(report) {
+    if (!report || report.ad) return false;
+    return report.kicks >= HELPER_PLAY_ATTEMPTS && report.readyState === 0 && report.networkState === 0 && report.source === 'none' && !(report.sourceBuffers > 0);
+  }
+
+  /**
+   * The length to go by when the element and the player both give one. YouTube's element reports
+   * a length rounded to the second for a while after the player has moved on to another video
+   * without a page load (a debug log has 232 for 232.161 s, and 267 for 266.941 s). Where the
+   * player's own figure is the exact one, that is used.
+   */
+  function videoLength(element, player) {
+    const ok = (x) => Number.isFinite(x) && x > 0;
+    const whole = (x) => Math.abs(x - Math.round(x)) < 1e-6;
+    if (!ok(element)) return ok(player) ? player : NaN;
+    if (whole(element) && ok(player) && !whole(player) && Math.abs(player - element) <= 0.5) return player;
+    return element;
+  }
+
   root.VRX = root.VRX || {};
-  root.VRX.gate = { playerSettled, outputIsSilent, silenceCause, storeSilence, SILENT_PEAK };
+  root.VRX.gate = { playerSettled, outputIsSilent, silenceCause, storeSilence, SILENT_PEAK, helperOrder, helperHintAfter, helperVerdict, helperInert, helperVideoTag, videoLength, HELPER_HINT_MAX_AGE_MS, HELPER_INERT_MS };
 })(typeof globalThis !== 'undefined' ? globalThis : self);

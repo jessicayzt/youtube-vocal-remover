@@ -7,6 +7,7 @@
 //                   result into the shared mixture store.
 import { ByteStreamParser, buildFile } from '../media/segments.js';
 import { SAMPLE_RATE } from './buffers.js';
+import { dlog } from './dlog.js';
 
 const R = globalThis.VRX.ranges;
 const GAP_TOLERANCE = 0.04;      // seconds; segments closer than this are considered contiguous
@@ -17,6 +18,11 @@ const DECODE_TIMEOUT_MS = 20000; // decodeAudioData that takes longer is treated
 const FAILED_RETRY_MS = 30000;   // a window the browser rejected is tried again after this long ...
 const FAILED_MAX_TRIES = 3;      // ... this many times in all (other sources may have arrived meanwhile)
 
+// Where a run was first decoded cold (see _decodeWindow): how much of it a later, warm decode
+// writes again, and how far into its own decode a window must be before its audio counts as warm.
+const PRE_ROLL_TOLERANCE_SAMPLES = 64; // a first window short by more than the declared pre-roll plus this has lost its end as well
+const COLD_SPAN_SAMPLES = 4410;     // 100 ms: the dropped pre-roll and the decoder's settling after it
+const COLD_WARM_UP_SAMPLES = 3528;  // 80 ms, the pre-roll Opus asks for
 const QUARANTINE_MS = 1200;      // a fresh segment is not used until this long after it arrived (see onAdStart)
 const AD_LEAD_MS = 8000;         // a stream first seen this shortly before an ad began is the ad's own
 
@@ -37,6 +43,7 @@ export class SegmentStore {
     if (!s) {
       s = { key, source, mime, parser: new ByteStreamParser(), init: null, initBytes: null, epoch: 0, segments: [], lastAppendAt: 0, firstSeenAt: Date.now() };
       this.streams.set(key, s);
+      dlog('capture', 'a new audio stream is arriving', { from: source === 'embed' ? 'the background fetch' : 'the page\'s player', mime, streams: this.streams.size }, this.videoId);
     }
     return s;
   }
@@ -51,11 +58,15 @@ export class SegmentStore {
     // little from the video element's is still this video, and rejecting it would leave the track
     // permanently empty.
     const known = !!expectedDuration && Number.isFinite(msDuration) && msDuration > 0;
-    if (known && Math.abs(msDuration - expectedDuration) > Math.max(10, expectedDuration * 0.1)) { this.droppedForeign++; return 0; }
+    if (known && Math.abs(msDuration - expectedDuration) > Math.max(10, expectedDuration * 0.1)) {
+      if (this.droppedForeign++ % 50 === 0) dlog('capture', 'audio of another length ignored (an ad, or another item)', { itsLength: msDuration, thisVideo: expectedDuration, soFar: this.droppedForeign, source }, this.videoId);
+      return 0;
+    }
     // The flag is the player's state at append time, and it is final. An ad's MediaSource can
     // report the video's own length, so the length test above does not catch every ad; letting a
     // flagged append through on the strength of its length put ad audio into the mixture.
     if (ad) {
+      if (this.droppedAd % 50 === 0) dlog('capture', 'audio appended during an ad ignored', { soFar: this.droppedAd + 1, source }, this.videoId);
       this.droppedAd++;
       // whatever this stream had half-parsed must not be glued onto the content that follows the ad
       const s = this.streams.get(key);
@@ -107,6 +118,7 @@ export class SegmentStore {
       if (kept.length !== s.segments.length) { dropped += s.segments.length - kept.length; s.segments = kept; s.parser.reset(); }
     }
     if (dropped) { this.droppedAdRetro += dropped; this.version++; }
+    dlog('capture', 'an ad began: audio that arrived just before it is taken back', { segmentsTakenBack: dropped, from: keyPrefix === 'main:' ? 'the page\'s player' : 'the background fetch' }, this.videoId);
     return dropped;
   }
 
@@ -146,7 +158,8 @@ export class SegmentStore {
    * second time for nothing, that one sample was marked decoded without ever being written, and
    * the audio that followed began one sample late -- a tick, wherever the stream had paused.
    */
-  runAt(t, sample = null) {
+  /** needLead: only a run in which the segment at `t` has another right before it (see _reviseColdStarts). */
+  runAt(t, sample = null, needLead = false) {
     const now = Date.now();
     const groups = new Map(); // initKey -> { initBytes, init, segments[], lastAppendAt }
     for (const s of this.streams.values()) {
@@ -182,6 +195,7 @@ export class SegmentStore {
       let a = idx, b = idx;
       while (a > 0 && list[a].start - list[a - 1].end <= GAP_TOLERANCE) a--;
       while (b + 1 < list.length && list[b + 1].start - list[b].end <= GAP_TOLERANCE) b++;
+      if (needLead && idx === a) continue;
       // Settled means the stream that delivered this run's last segment has gone quiet, not the whole
       // group: the main player appending somewhere else in the video (the same format, so the same
       // group) must not keep a finished helper's tail window waiting for a margin that never comes.
@@ -213,6 +227,9 @@ export class IncrementalDecoder {
     this.failedRetryMs = failedRetryMs;
     this.decodedSamples = []; // ranges in samples that hold real audio
     this.failed = [];         // { a, b, tries, at }: ranges in samples the browser could not decode (never played through us)
+    this.preRoll = new Map(); // format (init segment) -> samples the browser drops at the start of a mid-stream file
+    this.coldStarts = [];     // samples at which a run was first decoded with nothing before it (see _decodeWindow)
+    this.coldTries = new Map(); // cold start -> times a revision of it did not work out
     this.running = false;
     this.errorCount = 0;
     this.captureComplete = false;
@@ -248,7 +265,7 @@ export class IncrementalDecoder {
     if (this.running) { this.rerun = true; return; }
     this.running = true;
     this.error = null; // a failure is retried on the next pump rather than sticking
-    this._loop().then(() => { this.errorCount = 0; }, (e) => {
+    this._loop().then(() => this._reviseColdStarts()).then(() => { this.errorCount = 0; }, (e) => {
       // an exception must not leave the decoder waiting for an append that may never come
       this.error = e; this.errorCount++;
       console.error('[VocalRemover] decoder failed', e);
@@ -274,6 +291,24 @@ export class IncrementalDecoder {
     this.settleAt = at;
     this.settleTimer = setTimeout(() => { this.settleTimer = null; this.pump(); }, delay);
     if (this.settleTimer && typeof this.settleTimer.unref === 'function') this.settleTimer.unref(); // Node (tests): never keep the process alive
+  }
+
+  /**
+   * A run first decoded with nothing in front of it (see _decodeWindow) is decoded again at its
+   * start as soon as some stream holds both that spot and the audio before it. Usually the
+   * window that fills the gap before it does this in passing. It cannot when the audio before
+   * it was decoded right up to that spot before the same stream had delivered the audio after
+   * it (a background fetch that delivers slowly, or in another format than the watched player):
+   * nothing is missing there any more, so no window would ever come by again.
+   */
+  async _reviseColdStarts() {
+    for (const cold of this.coldStarts.slice()) {
+      if ((this.coldTries.get(cold) || 0) >= 2) continue; // the browser would not decode it: left as it is
+      const run = this.store.runAt(cold / SAMPLE_RATE + 0.0005, null, true);
+      if (!run) continue; // still nothing before it
+      await this._decodeWindow(run, run.list, run.index - 1, run.index, run.index, run.index, cold, cold + COLD_SPAN_SAMPLES);
+      if (this.coldStarts.includes(cold)) this.coldTries.set(cold, (this.coldTries.get(cold) || 0) + 1);
+    }
   }
 
   /** Segments the store still holds back (see SegmentStore.onAdStart) need a look once released, even if nothing else arrives. */
@@ -355,7 +390,8 @@ export class IncrementalDecoder {
     this.onProgress({ decoded: this.decodedRanges() });
   }
 
-  async _decodeWindow(run, list, mStart, wStart, wEnd, mEnd, gapSample) {
+  /** limitEnd: write no further than this sample (a revision of a cold start rewrites only that). */
+  async _decodeWindow(run, list, mStart, wStart, wEnd, mEnd, gapSample, limitEnd = Infinity) {
     const segs = list.slice(mStart, mEnd + 1);
     const file = buildFile(run.initBytes, segs.map((s) => s.bytes), run.init.container);
     if (!this.ctx) this.ctx = new OfflineAudioContext(2, 1, SAMPLE_RATE);
@@ -373,21 +409,53 @@ export class IncrementalDecoder {
       ]);
     } catch (e) {
       if (String(e && e.message).includes('timed out') && this.ctx === ctx) this.ctx = null;
-      console.debug('[VocalRemover] decodeAudioData rejected a window', segs[0].start.toFixed(2), '-', segs[segs.length - 1].end.toFixed(2), run.init.container, run.init.codec, segs.length, 'segments', String(e && e.message || e));
+      dlog('decoder', 'the browser could not decode a window', { from: segs[0].start, to: segs[segs.length - 1].end, container: run.init.container, codec: run.init.codec, segments: segs.length, error: String(e && e.message || e) }, this.videoId);
       return false;
     } finally { if (timer) clearTimeout(timer); }
     const firstStart = segs[0].start;
     const expected = Math.round((segs[segs.length - 1].end - firstStart) * SAMPLE_RATE);
     const actual = audio.length;
-    // For reading in the engine's console (verbose level): how much shorter than its timestamps
-    // each window came back says how the browser treats the codec's pre-roll and padding, which
-    // is what the placement below has to guess.
-    console.debug('[VocalRemover] decoded window', firstStart.toFixed(3), '-', segs[segs.length - 1].end.toFixed(3), run.init.container, run.init.codec,
-      segs.length, 'segments, leading margin', mStart < wStart, 'expected', expected, 'got', actual, 'short by', expected - actual);
     let decodedStart = firstStart;
-    // mid-stream windows lose the codec pre-roll at the very beginning: realign by the shortfall
+    // A window comes back shorter than its timestamps say, because the browser drops the codec's
+    // pre-roll at the start of whatever file it is given. It is placed so that its end falls on
+    // the end of its last segment, which is where it meets the audio that follows.
+    //
+    // That goes for the window at the very start of the stream too. It used to be left where its
+    // timestamps put it, on the assumption that a file starting at 0 comes back whole. A debug
+    // log of a real run says otherwise: Chrome returned the first window of an Opus stream 353
+    // samples short (and every later one 287 short). Unshifted, that window ended 8 ms before
+    // the next one began, and the gap was filled with silence: a dropout at the end of the
+    // first window (20 s in) of every such track.
     const shortfall = expected - actual;
-    if (firstStart > 0.01 && shortfall > 0 && shortfall < SAMPLE_RATE * 0.25) decodedStart += shortfall / SAMPLE_RATE;
+    let shift = shortfall > 0 && shortfall < SAMPLE_RATE * 0.25 ? shortfall : 0;
+    if (shift && firstStart > 0.01) {
+      // The stream's last window is shorter still, by what the encoder trimmed off its final
+      // packet (432 against 287 in that log). Only the pre-roll is missing at its start: moved
+      // by all of it, the end of the track sat 3 ms late against the audio before it, a few
+      // milliseconds of which were then heard twice.
+      // The pre-roll is the least any mid-stream window of this format has come back short by:
+      // what the browser is seen to drop, which need not be to the sample what the stream's
+      // header declares. Before any has been seen, the header is the guide -- for one case. The
+      // last window can be the first one decoded: capture that starts over while the video plays
+      // begins at the player's buffer edge, and in the last two minutes of a video that edge is
+      // the end. A later log showed exactly that: 662 samples short where the header (Opus: a
+      // codec delay of 6.5 ms) says 287, all of it taken for pre-roll, and the end of the track
+      // placed, and processed, 8.5 ms late. A first window short by clearly more than the
+      // header says is that case: it is moved by the declared amount, and teaches nothing.
+      const declared = Math.round((run.init && run.init.codecDelaySeconds ? run.init.codecDelaySeconds : 0) * SAMPLE_RATE);
+      const learnt = this.preRoll.get(segs[0].initKey);
+      if (learnt !== undefined) { if (shift < learnt) this.preRoll.set(segs[0].initKey, shift); else shift = learnt; }
+      else if (declared > 0 && shift > declared + PRE_ROLL_TOLERANCE_SAMPLES) shift = declared;
+      else this.preRoll.set(segs[0].initKey, shift);
+    }
+    // For the debug log: how much shorter than its timestamps each window came back says how the
+    // browser treats the codec's pre-roll and padding, and movedBy is what was made of it here.
+    dlog('decoder', 'window decoded', {
+      from: firstStart, to: segs[segs.length - 1].end, container: run.init.container, codec: run.init.codec, segments: segs.length,
+      leadingMargin: mStart < wStart, expectedSamples: expected, gotSamples: actual, shortBy: shortfall, movedBy: shift,
+      contextRate: audio.sampleRate, channels: audio.numberOfChannels,
+    }, this.videoId);
+    decodedStart += shift / SAMPLE_RATE;
     const L = audio.getChannelData(0);
     const Rch = audio.numberOfChannels > 1 ? audio.getChannelData(1) : L;
     const decodedStartSample = Math.round(decodedStart * SAMPLE_RATE);
@@ -395,7 +463,29 @@ export class IncrementalDecoder {
     // audio is real audio and closes sub-frame holes between segment boundaries), but not the
     // trailing margin segment
     const keepStart = Math.max(gapSample, decodedStartSample);
-    const keepEnd = Math.min(this.totalSamples, Math.round(list[wEnd].end * SAMPLE_RATE), decodedStartSample + actual);
+    let keepEnd = Math.min(this.totalSamples, Math.round(list[wEnd].end * SAMPLE_RATE), decodedStartSample + actual, limitEnd);
+    // A run that begins mid-video (capture switched on, or started over, while the video was
+    // playing) is decoded with nothing in front of it: the pre-roll the browser drops is then
+    // real audio, stored as a few milliseconds of silence, and the decoder starts cold. When the
+    // audio before it arrives later, the window that brings it has decoded that spot properly --
+    // but stopped writing exactly there, at the end of its own last segment, so the notch stayed
+    // for good. It now writes on across it, and says so: what was processed from the first
+    // version is processed again (see Session.onDecodeProgress).
+    const rewrote = [];
+    for (let i = this.coldStarts.length - 1; i >= 0; i--) {
+      const cold = this.coldStarts[i];
+      if (cold < keepStart || cold > keepEnd + 1 || cold - decodedStartSample < COLD_WARM_UP_SAMPLES) continue;
+      const to = Math.min(this.totalSamples, cold + COLD_SPAN_SAMPLES, decodedStartSample + actual);
+      if (to <= cold) continue;
+      keepEnd = Math.max(keepEnd, to);
+      rewrote.push([cold, to]);
+      this.coldStarts.splice(i, 1);
+    }
+    // this window is such a cold start itself: remembered until a later one covers it
+    if (mStart === wStart && firstStart > 0.01 && shift > 0 && keepStart === decodedStartSample && keepEnd > keepStart) {
+      const at = Math.round(firstStart * SAMPLE_RATE);
+      if (!this.coldStarts.includes(at)) this.coldStarts.push(at);
+    }
     if (keepStart > gapSample) {
       // a few samples in front of the decoded audio can never be recovered (codec pre-roll at a
       // format seam, or a sub-frame hole): fill with silence so the gap does not stall
@@ -412,7 +502,8 @@ export class IncrementalDecoder {
     this._pruneFailed();
     this.buffers.syncMixReady(this.decodedSamples, keepStart, keepEnd);
     this.decodedSecondsTotal += n / SAMPLE_RATE;
-    this.onProgress({ decoded: this.decodedRanges() });
+    if (rewrote.length) dlog('decoder', 'audio first decoded without its lead-in is decoded again, properly', { at: rewrote.map(([a]) => (a / SAMPLE_RATE).toFixed(3)).join(','), samplesEach: COLD_SPAN_SAMPLES }, this.videoId);
+    this.onProgress(rewrote.length ? { decoded: this.decodedRanges(), rewrote } : { decoded: this.decodedRanges() });
     return true;
   }
 
@@ -430,6 +521,7 @@ export class IncrementalDecoder {
 
   /** Capture has ended (helper finished or failed): allow decoding short/unsettled tails and silence tiny gaps. */
   finish() {
+    if (!this.finishing) dlog('decoder', 'the background fetch has reached the end: what is left is decoded now', null, this.videoId);
     this.finishing = true;
     if (this.failed.length) { this.failed = []; this.captureComplete = false; }
     this.pump();

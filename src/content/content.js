@@ -2,7 +2,7 @@
 //  - In the top-level watch page it is the controller: UI panel, seek-bar overlay, settings,
 //    connection to the offscreen audio engine, playback sync, hidden helper embed, audio takeover.
 //  - In our hidden helper embed (…/embed/ID#vrx-helper) it only relays captured segments to the engine.
-// Depends on the classic scripts loaded before it: VRX.ranges, VRX.gate, VRX.echo, VRX.b64, VRX_UI.
+// Depends on the classic scripts loaded before it: VRX.ranges, VRX.gate, VRX.echo, VRX.log, VRX.b64, VRX_UI.
 (() => {
   const isTop = window === window.top;
   const isOurEmbed = /(^|[#&])vrx-helper(=|&|$)/.test(location.hash) || window.name === 'vrx-helper';
@@ -10,7 +10,6 @@
 
   const b64 = globalThis.VRX.b64;
   const R = globalThis.VRX.ranges;
-  const log = (...a) => console.debug('[VocalRemover]', ...a);
   const DEFAULT_SETTINGS = { enabled: false, vocalLevel: 0, semitones: 0, modelId: 'inst_hq_5', quality: 'high' };
   const MODELS = [
     { id: 'inst_hq_5', label: 'MDX-Net Inst HQ 5 (2025, default)' },
@@ -64,6 +63,33 @@
   const tasks = [];
   taskChannel.port1.onmessage = () => { const fn = tasks.shift(); if (fn) fn(); };
   const queueTask = (fn) => { tasks.push(fn); taskChannel.port2.postMessage(0); };
+
+  // ---------------------------------------------------------------- debug log (src/shared/log.js)
+  // What this page did, kept in memory and passed on to the engine, whose copy outlives this
+  // page's reloads. Each line also shows in this page's console (verbose level), as before.
+  const LOG = globalThis.VRX.log;
+  const videoIdNow = () => { try { return location.pathname === '/watch' ? new URLSearchParams(location.search).get('v') : null; } catch (e) { return null; } };
+  const asText = (x) => { if (typeof x === 'string') return x; if (x instanceof Error) return x.message; try { return JSON.stringify(x); } catch (e) { return String(x); } };
+  let logOut = [];       // entries not yet passed to the engine (kept while there is no connection)
+  let logPort = () => null; // each role sets this: its open connection to the engine, or null
+  let logFlushQueued = false;
+  const flushLog = () => {
+    logFlushQueued = false;
+    const port = logPort();
+    if (!port || !logOut.length) return;
+    const batch = logOut;
+    logOut = [];
+    try { port.postMessage({ type: 'log', entries: batch }); } catch (e) { logOut = batch.concat(logOut).slice(-300); }
+  };
+  const plog = LOG.createLog({
+    origin: 'p' + Math.random().toString(36).slice(2, 7),
+    mirror: (e) => console.debug('[VocalRemover]', LOG.formatEntry(e)),
+    // a task of its own, not a timer: timers are held back in a hidden tab (see above)
+    sink: (e) => { logOut.push(e); if (logOut.length > 300) logOut.shift(); if (!logFlushQueued) { logFlushQueued = true; queueTask(flushLog); } },
+  });
+  /** A line in the debug log. src: 'page' (this script) or 'hook' (the page-world script). */
+  const say = (msg, data, src = 'page') => plog.add(src, msg, data, videoIdNow());
+  const log = (...a) => say(a.map(asText).join(' '));
 
   /**
    * Captured segments are base64'd to cross the extension message boundary, which is real work
@@ -144,6 +170,7 @@
       // still waiting there, and the engine finished the track without them
       else if (m.t === 'embed') { const { t, buf, ...rest } = m; relayQueue.control({ type: 'embed', ...rest }); }
     });
+    logPort = () => port; // this frame's lines go to the engine over its own connection
     send({ type: 'embed', event: 'alive', href: location.href, top: window === window.top, stage: 'content-script' });
     const hello = () => { if (port) { try { port.postMessage({ type: 'hello', role: 'capture', source: 'embed', videoId, href: location.href }); } catch (e) { /* reconnect handles it */ } } };
     // A helper that has lost its engine for good must not sit there fetching until the person
@@ -197,6 +224,9 @@
     lastPong: null, pendingVideo: null, pendingVideoTicks: 0,
     qualityPrefBefore: undefined,
     pageTakeover: false,   // what the page-world hook last said: has it silenced the page for the engine?
+    helperLadder: null,    // the ways of fetching in the background, in the order this session tries them
+    helperWorked: null,    // { videoId, kind }: the way that delivered audio in this tab (the video as a tag, see helperVideoTag)
+    helperHint: null,      // what is remembered about that across page loads (see VRX.gate.helperOrder)
     navStoppedAt: 0,       // a navigation ended the session at this time, and nothing has started one since
   };
   // What the engine is told about the page's own audio: silent for it only when that was both
@@ -254,12 +284,14 @@
   // ---------------------------------------------------------------- settings
   async function loadSettings() {
     try {
-      const { settings } = await chrome.storage.local.get('settings');
+      const { settings, helperHint } = await chrome.storage.local.get(['settings', 'helperHint']);
       S.settings = { ...DEFAULT_SETTINGS, ...(settings || {}) };
+      S.helperHint = helperHint && typeof helperHint === 'object' ? helperHint : null;
     } catch (e) { log('settings load failed', e); }
   }
   const ownWrites = globalThis.VRX.echo.createEchoFilter();
   function saveSettings(patch) {
+    say('setting changed in this tab', patch);
     S.settings = { ...S.settings, ...patch };
     if (S.panel) S.panel.setSettings(S.settings);
     // The engine hears first, synchronously: switching the feature off tears the port down right
@@ -270,12 +302,14 @@
     try { chrome.storage.local.set({ settings: S.settings }).catch((e) => log('settings save failed', e)); } catch (e) { log('settings save failed', e); }
   }
   chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.helperHint) S.helperHint = changes.helperHint.newValue || null; // learnt in another tab
     if (area !== 'local' || !changes.settings) return;
     const next = { ...DEFAULT_SETTINGS, ...(changes.settings.newValue || {}) };
     // This tab's own write coming back: already applied when it was made. Applied again here,
     // the echo of one click, arriving after the next, set the panel back and lost a click.
     if (ownWrites.isEcho(next)) return;
     const wasEnabled = S.settings.enabled;
+    say('settings changed in another tab (or by the popup): applied here', { enabled: next.enabled, transpose: next.semitones, vocals: next.vocalLevel, model: next.modelId, quality: next.quality });
     S.settings = next;
     if (S.panel) S.panel.setSettings(next);
     sendToEngine({ type: 'settings', settings: next });
@@ -310,6 +344,8 @@
    */
   async function clearCache() {
     const portAtClick = S.port;
+    const t0 = Date.now();
+    say('Clear cache pressed', { featureOn: !!S.settings.enabled, sessionActive: S.sessionActive, connected: !!S.port, panel: S.engineState ? S.engineState.phase : null });
     let res = null;
     try {
       res = await Promise.race([
@@ -317,7 +353,8 @@
         new Promise((resolve) => setTimeout(() => resolve(null), 10000)),
       ]);
     } catch (e) { res = { ok: false, error: String(e && e.message || e) }; }
-    if (!res || !res.ok) { log('clearing the cache failed', res && res.error); return false; }
+    if (!res || !res.ok) { say('Clear cache failed', { error: res ? res.error : 'no answer within 10 s', ms: Date.now() - t0 }); return false; }
+    say('Clear cache: the engine and the disk cache are empty', { videosLetGo: res.videos, ms: Date.now() - t0 });
     if (portAtClick) setTimeout(() => { if (S.sessionActive && S.port === portAtClick) restartSession('the cache was cleared (no word from the engine)'); }, 1000);
     return true;
   }
@@ -379,6 +416,7 @@
     switch (m.type) {
       case 'plan':
         // the engine has a session for this video: from here on captured audio goes straight through
+        say('engine: session ready', { audioMustBeFetched: !!m.needCapture });
         S.engineReady = true;
         S.reconnectAttempts = 0;
         pendingDrain(); // everything captured while the engine was starting
@@ -386,12 +424,18 @@
         if (m.needCapture) wantHelper(); else { S.helperWanted = false; removeHelper(); }
         break;
       case 'need-embed': wantHelper(); break;
-      case 'capture-complete': S.captureNeeded = false; S.helperWanted = false; removeHelper(); break;
+      case 'capture-complete': say('engine: the whole audio is fetched'); S.captureNeeded = false; S.helperWanted = false; removeHelper(); break;
       case 'embed-alive': if (S.helper) { S.helper.alive = true; log('helper', S.helper.kind, 'alive:', m.info || ''); } break;
-      case 'embed-keepalive': if (S.helper) S.helper.alive = true; break; // the helper's player is running; only data counts as progress
-      case 'embed-dom': if (S.helper) { S.helper.dom = m.info; S.helper.lastProgress = Date.now(); log('helper', S.helper.kind, 'page state:', m.info); } break;
-      case 'embed-progress': if (S.helper) { S.helper.progress = true; S.helper.lastProgress = Date.now(); } break;
-      case 'embed-ended': if (S.helper) { S.helper.progress = true; S.helper.ended = true; S.helper.lastProgress = Date.now(); } break; // all fetched; the engine finishes decoding, then removes it
+      case 'embed-keepalive': // the helper's player is running; only data counts as progress
+        if (S.helper) {
+          S.helper.alive = true;
+          if (m.inert && !S.helper.inert) { S.helper.inert = true; say('helper ' + S.helper.kind + ' has been asked to play as often as it will be and has loaded nothing: not waiting the full time for it'); }
+        }
+        break;
+      // (the log line leaves out the helper page's title and text)
+      case 'embed-dom': if (S.helper) { S.helper.dom = m.info; S.helper.lastProgress = Date.now(); S.helper.quietMs = 0; say('helper ' + S.helper.kind + ' page state', m.info ? { hasPlayer: m.info.hasPlayer, hasVideo: m.info.hasVideo, readyState: m.info.readyState, playerError: m.info.error ? String(m.info.error).slice(0, 120) : undefined } : null); } break;
+      case 'embed-progress': if (S.helper) { S.helper.progress = true; S.helper.lastProgress = Date.now(); S.helper.quietMs = 0; if (m.audio) helperDelivers(); } break;
+      case 'embed-ended': if (S.helper) { S.helper.progress = true; S.helper.ended = true; S.helper.lastProgress = Date.now(); S.helper.quietMs = 0; say('helper ' + S.helper.kind + ' has fetched to the end', { afterMs: Date.now() - S.helper.started }); } break; // all fetched; the engine finishes decoding, then removes it
       case 'embed-error': failHelper('helper player error: ' + (m.message || 'unknown')); break;
       case 'embed-failed': removeHelper(); break;
       case 'state':
@@ -399,19 +443,23 @@
         pushUIState();
         break;
       case 'takeover':
+        say(m.on ? 'engine asks for the audio: silence the page' : 'engine gives the audio back: release the page', { pageSilentNow: pageSilenced(), ad: S.adShowing || undefined });
         setTakeover(!!m.on);
         break;
       case 'cache-cleared':
+        say('engine: the cache was cleared; this video starts over', { sessionActive: S.sessionActive });
         // The engine has let go of everything it held, this video included: fetch and process it
         // again. Every time it says so -- a second clear moments after the first drops the
         // session that the first one's restart had just made.
         if (S.sessionActive) restartSession('the cache was cleared');
         break;
       case 'displaced':
+        say('engine: this video is now driven from another tab');
         // the same video was opened in another tab, which drives it now; one page per video
         failSession('This video is now handled in another tab. Press Retry to bring it back to this one.');
         break;
       case 'error':
+        say('engine error', { message: m.message, detail: m.detail });
         S.engineState = { ...(S.engineState || {}), phase: 'error', message: m.message || 'Engine error', detail: m.detail || null };
         pushUIState();
         break;
@@ -472,7 +520,7 @@
         const d = video.duration;
         const p = S.lastPong;
         const pd = p && p.videoId === S.videoId && Number.isFinite(p.duration) && p.duration > 0 ? p.duration : NaN;
-        if (Number.isFinite(d) && d > 0 && (!Number.isFinite(pd) || Math.abs(d - pd) <= 2)) return d;
+        if (Number.isFinite(d) && d > 0 && (!Number.isFinite(pd) || Math.abs(d - pd) <= 2)) return globalThis.VRX.gate.videoLength(d, pd);
         if (Date.now() - since > DURATION_WAIT_MS) return Number.isFinite(pd) ? pd : (Number.isFinite(d) && d > 0 ? d : null);
       }
       await sleep(200);
@@ -502,6 +550,8 @@
     // change) must not leave an earlier startSession() still running alongside the new one
     const token = ++S.sessionToken;
     const alive = () => S.sessionActive && S.sessionToken === token && S.videoId === videoId;
+    const startedAt = Date.now();
+    say('session starting', { transpose: S.settings.semitones, vocals: S.settings.vocalLevel, model: S.settings.modelId, quality: S.settings.quality });
     S.sessionActive = true;
     S.videoId = videoId;
     S.engineState = null; S.engineReady = false;
@@ -535,13 +585,15 @@
     const held = await trackHeld(videoId);
     if (!alive()) return;
     const minBuffer = held === 'memory' ? ENGINE_MIN_BUFFER_HELD_SECONDS : held === 'disk' ? ENGINE_MIN_BUFFER_CACHED_SECONDS : ENGINE_MIN_BUFFER_SECONDS;
+    say('before connecting: does the engine already hold this track?', { answer: held || 'no', duration, waitForBufferedSeconds: minBuffer, msSinceStart: Date.now() - startedAt });
     if (!playerSettled(video, minBuffer)) {
-      setPreflight('Waiting for the video to finish buffering…');
+      // (a video that is loaded and has not been started is waited for too: after Back, say)
+      setPreflight(video.paused && video.readyState >= 3 ? 'Waiting for the video to start playing…' : 'Waiting for the video to finish buffering…');
       const t0 = Date.now();
       await waitFor(() => (playerSettled(video, minBuffer) || !alive() ? true : null), ENGINE_MAX_WAIT_MS, 250);
       if (!alive()) return;
       S.preflight = null;
-      log('engine start gate waited', Date.now() - t0, 'ms');
+      say('waited for the player to settle before starting the engine', { ms: Date.now() - t0, settled: playerSettled(video, minBuffer), bufferedAhead: bufferedAhead(video) });
     }
     try {
       const port = await connectEngine('vrx-controller');
@@ -552,6 +604,7 @@
       port.onMessage.addListener((m) => { if (S.port === port) handleEngineMessage(m); });
       port.onDisconnect.addListener(() => {
         if (S.port !== port) return;
+        say('the connection to the engine closed', { sessionActive: S.sessionActive, reconnectsSoFar: S.reconnectAttempts });
         S.port = null; S.engineReady = false;
         setTakeover(false);
         if (S.sessionActive) {
@@ -567,6 +620,8 @@
       });
       const title = (document.title || '').replace(/ - YouTube$/, '');
       port.postMessage({ type: 'hello', role: 'controller', videoId, duration, title, settings: S.settings, wall: wall() });
+      say('connected to the engine', { duration, msSinceStart: Date.now() - startedAt, at: video.currentTime, playing: isPlaying(video) });
+      flushLog(); // what was noted before there was a connection
       // captured audio held so far goes over once the engine confirms the session (its 'plan')
     } catch (e) {
       failSession('Could not start the audio engine: ' + (e && e.message ? e.message : e));
@@ -581,7 +636,7 @@
     cmdHook({ t: 'shadow' });
     cmdHook({ t: 'arm', on: true });
     cmdHook({ t: 'capture', on: true });
-    log('capture enabled');
+    say('capture enabled; first position report sent', { elementChangedDuringStart: current !== video || undefined });
     sendSync('start');
   }
 
@@ -596,6 +651,7 @@
     S.pageTakeover = false;
     cmdHook({ t: 'capture', on: false });
     cmdHook({ t: 'unshadow' });
+    flushLog(); // while the connection is still there
     if (S.port) { try { S.port.postMessage({ type: 'bye' }); S.port.disconnect(); } catch (e) { /* ignore */ } }
     S.port = null; S.engineReady = false;
     S.helperWanted = false;
@@ -608,12 +664,14 @@
   }
 
   function failSession(message) {
+    say('session failed', { message });
     teardownSession();
     S.engineState = { phase: 'error', message, detail: null, backend: null, speed: null, duration: S.duration, captured: [], decoded: [], processed: [], fromCache: false };
     pushUIState();
   }
 
   function stopSession() {
+    if (S.sessionActive) say('session ended', { connected: !!S.port, pageSilent: pageSilenced() });
     teardownSession();
     S.engineState = null;
     pushUIState();
@@ -648,9 +706,16 @@
 
   hookListeners.add((m) => {
     if (m.t === 'pong') { S.lastPong = m; return; }
+    if (m.t === 'log') { if (freshReport(m)) say(String(m.m), m.d, 'hook'); return; } // the page-world script's own lines
     // `takeover` says whether the hook has silenced the page for the engine: the engine opens its own gain on that word
-    if (m.t === 'vol') { if (!freshReport(m)) return; S.pageTakeover = !!m.takeover; if (S.port) sendToEngine({ type: 'vol', volume: m.volume, muted: m.muted, takeover: pageSilenced() }); return; }
-    if (m.t === 'takeover-state') { if (freshReport(m)) S.pageTakeover = !!m.on; return; }
+    if (m.t === 'vol') {
+      if (!freshReport(m)) return;
+      if (!!m.takeover !== S.pageTakeover) say(m.takeover ? 'the hook reports: the page is silent' : 'the hook reports: the page is audible', { volume: m.volume, muted: m.muted, asked: S.takeover });
+      S.pageTakeover = !!m.takeover;
+      if (S.port) sendToEngine({ type: 'vol', volume: m.volume, muted: m.muted, takeover: pageSilenced() });
+      return;
+    }
+    if (m.t === 'takeover-state') { if (freshReport(m)) { say('the hook reports: nothing to silence yet (no player element)', { on: !!m.on }); S.pageTakeover = !!m.on; } return; }
     if (m.t === 'hook-error') { log('hook error', m.message); return; }
     if (m.t !== 'seg' && m.t !== 'sb-reset' && m.t !== 'sb-new' && m.t !== 'discontinuity') return;
     if (!S.settings.enabled) return;
@@ -754,7 +819,7 @@
     const update = () => {
       // only a linear ad replaces the content's audio; overlay ads also set `ad-showing`
       const ad = player.classList.contains('ad-interrupting');
-      if (ad !== S.adShowing) { S.adShowing = ad; sendSync('ad'); if (ad) setTakeover(false); }
+      if (ad !== S.adShowing) { say(ad ? 'an ad began' : 'the ad ended'); S.adShowing = ad; sendSync('ad'); if (ad) setTakeover(false); }
     };
     update();
     S.adObserver = new MutationObserver(update);
@@ -771,6 +836,7 @@
     // no element to silence yet, a message went missing), and the repeat has to reach the hook:
     // dropped here as "already asked", the engine would wait for a confirmation that never comes.
     if (S.takeover === on && S.pageTakeover === on) return;
+    say(on ? 'telling the hook to silence the page' : 'telling the hook to release the page', { repeat: S.takeover === on || undefined, hookSaid: S.pageTakeover });
     S.takeover = on;
     cmdHookNow({ t: 'takeover', on });
   }
@@ -877,7 +943,9 @@
   }
   function startHelper(stage = 0) {
     if (S.helper || !S.sessionActive || !S.videoId) return;
-    const kind = HELPER_STAGES[stage];
+    // the way that is known to work for this video (or was needed by the last few) goes first
+    if (stage === 0 || !S.helperLadder) S.helperLadder = globalThis.VRX.gate.helperOrder(HELPER_STAGES, { videoId: globalThis.VRX.gate.helperVideoTag(S.videoId), worked: S.helperWorked, hint: S.helperHint });
+    const kind = S.helperLadder[stage];
     if (!kind) return;
     if (kind === 'watch-tab') { startHelperTab(stage); return; }
     S.qualityPrefBefore = readQualityPref(); // what to put back if the helper's player changes it
@@ -897,24 +965,24 @@
     iframe.src = helperUrl(kind);
     iframe.addEventListener('load', () => log('helper', kind, 'iframe load event'));
     (document.body || document.documentElement).appendChild(iframe);
-    S.helper = { kind, stage, el: iframe, tabId: null, started: Date.now(), alive: false, progress: false, lastProgress: Date.now(), dom: null };
+    S.helper = { kind, stage, el: iframe, tabId: null, started: Date.now(), alive: false, progress: false, lastProgress: Date.now(), dom: null, activeMs: 0, quietMs: 0, checkedAt: Date.now() };
     S.helperWatchdog = setInterval(checkHelper, 2000);
-    sendToEngine({ type: 'embed-started', kind });
-    log('helper', kind, 'started');
+    sendToEngine({ type: 'embed-started', kind, attempt: stage + 1, of: S.helperLadder.length });
+    say('helper ' + kind + ' started', { attempt: stage + 1, of: S.helperLadder.length, order: S.helperLadder.join(' > '), remembered: S.helperLadder[0] !== HELPER_STAGES[0] ? S.helperLadder[0] : undefined });
   }
   async function startHelperTab(stage) {
     if (!S.sessionActive || !S.videoId || S.helper) return;
     const kind = 'watch-tab';
     S.qualityPrefBefore = readQualityPref();
-    S.helper = { kind, stage, el: null, tabId: null, started: Date.now(), alive: false, progress: false, lastProgress: Date.now(), dom: null, opening: true };
+    S.helper = { kind, stage, el: null, tabId: null, started: Date.now(), alive: false, progress: false, lastProgress: Date.now(), dom: null, opening: true, activeMs: 0, quietMs: 0, checkedAt: Date.now() };
     let res = null;
     try { res = await chrome.runtime.sendMessage({ type: 'open-helper', url: helperUrl(kind) }); } catch (e) { res = { ok: false, error: String(e) }; }
     if (!S.helper || S.helper.kind !== kind) { if (res && res.ok) chrome.runtime.sendMessage({ type: 'close-helper', tabId: res.tabId }).catch(() => {}); return; }
     if (!res || !res.ok) { S.helper = null; sendToEngine({ type: 'embed-failed', reason: 'background tab could not be opened' }); return; }
-    S.helper.tabId = res.tabId; S.helper.opening = false; S.helper.started = Date.now();
+    S.helper.tabId = res.tabId; S.helper.opening = false; S.helper.started = Date.now(); S.helper.checkedAt = Date.now();
     S.helperWatchdog = setInterval(checkHelper, 2000);
-    sendToEngine({ type: 'embed-started', kind });
-    log('helper background tab started', res.tabId);
+    sendToEngine({ type: 'embed-started', kind, attempt: stage + 1, of: (S.helperLadder || HELPER_STAGES).length });
+    say('helper background tab started', { tab: res.tabId, attempt: stage + 1, of: (S.helperLadder || HELPER_STAGES).length });
   }
   // Progress here means captured audio reaching the engine (or an ad running its course), never
   // a mere sign of life: a helper whose player is alive but fetching nothing is stuck and is
@@ -924,11 +992,34 @@
     if (!h) return;
     const now = Date.now();
     if (h.opening) { if (now - h.started > 15000) failHelper('the background tab did not open'); return; }
-    if (S.helperThrottled) { h.started = now; h.lastProgress = now; return; } // idle by our own request
-    if (h.ended) return; // nothing more to deliver; capture-complete removes it once decoding is done
-    if (!h.alive && now - h.started > 15000) return failHelper('the helper player page never loaded');
-    if (h.alive && !h.progress && now - h.started > 30000) return failHelper('the helper player did not start' + (h.dom ? ' (' + describeDom(h.dom) + ')' : ''));
-    if (h.progress && now - h.lastProgress > 45000) return failHelper('the helper player stopped delivering audio');
+    // Only the time it has had to work in counts. While it is paused at our request it is idle,
+    // and that time used to start the wait over: every seek in the watched video (which pauses
+    // the helper for a few seconds) gave a helper that would never start another half minute.
+    const elapsed = Math.max(0, now - (h.checkedAt || now));
+    h.checkedAt = now;
+    if (S.helperThrottled) return;
+    h.activeMs = (h.activeMs || 0) + elapsed;
+    h.quietMs = (h.quietMs || 0) + elapsed;
+    const verdict = globalThis.VRX.gate.helperVerdict(h); // nothing more to deliver once it has ended; capture-complete removes it then
+    if (verdict) failHelper(verdict + (verdict.includes('did not start') && h.dom ? ' (' + describeDom(h.dom) + ')' : ''));
+  }
+  /** The helper's audio has reached the engine: this way of fetching works here, which is worth remembering. */
+  function helperDelivers() {
+    const h = S.helper;
+    if (!h || h.delivered) return;
+    h.delivered = true;
+    say('helper ' + h.kind + ' is delivering audio', { afterMs: Date.now() - h.started, attempt: h.stage + 1 });
+    const video = globalThis.VRX.gate.helperVideoTag(S.videoId); // a tag, not the id: this is kept across page loads
+    S.helperWorked = { videoId: video, kind: h.kind };
+    const fromTheTop = !S.helperLadder || S.helperLadder[0] === HELPER_STAGES[0];
+    const hint = globalThis.VRX.gate.helperHintAfter(HELPER_STAGES, S.helperHint, { kind: h.kind, videoId: video, fromTheTop });
+    if (JSON.stringify(hint) === JSON.stringify(S.helperHint)) return;
+    S.helperHint = hint;
+    try {
+      const done = hint ? chrome.storage.local.set({ helperHint: hint }) : chrome.storage.local.remove('helperHint');
+      if (done && typeof done.catch === 'function') done.catch(() => {});
+    } catch (e) { /* remembered for this tab only */ }
+    if (hint) say('remembered: this way of fetching goes first next time', { kind: hint.kind, videosInARow: hint.count });
   }
   function describeDom(d) {
     if (!d) return '';
@@ -938,10 +1029,19 @@
   function failHelper(reason) {
     const h = S.helper;
     if (!h) return;
-    log('helper', h.kind, 'failed:', reason);
+    say('helper ' + h.kind + ' failed', { reason, attempt: h.stage + 1, workedForMs: Math.round(h.activeMs || 0), everAlive: h.alive, everDelivered: !!h.delivered });
     removeHelper();
     S.helperFailures = (S.helperFailures || []).concat(`${h.kind}: ${reason}`);
-    if (h.stage + 1 < HELPER_STAGES.length) { startHelper(h.stage + 1); return; }
+    const ladder = S.helperLadder || HELPER_STAGES;
+    if (h.stage === 0 && h.kind !== HELPER_STAGES[0]) {
+      // the way remembered as working does not (any more): forgotten, and the rest are tried in their usual order
+      S.helperWorked = null;
+      if (S.helperHint) {
+        S.helperHint = null;
+        try { const done = chrome.storage.local.remove('helperHint'); if (done && typeof done.catch === 'function') done.catch(() => {}); } catch (e) { /* ignore */ }
+      }
+    }
+    if (h.stage + 1 < ladder.length) { startHelper(h.stage + 1); return; }
     // Every kind of helper failed. Wanting one still would restart the ladder on the next heartbeat,
     // opening and closing a background tab every couple of minutes; wait a good while instead.
     S.helperWanted = false; S.helperRetryAt = Date.now() + HELPER_RETRY_MS;
@@ -959,7 +1059,27 @@
   document.addEventListener('securitypolicyviolation', (e) => {
     if (S.helper && S.helper.el && /youtube(-nocookie)?\.com/.test(e.blockedURI || '')) failHelper('the page blocked the helper iframe (' + e.violatedDirective + ')');
   });
-  window.addEventListener('pagehide', () => { removeHelper(); });
+  window.addEventListener('pagehide', () => { say('the page is going away (reload, navigation or close)', { sessionActive: S.sessionActive, pageSilent: pageSilenced() }); flushLog(); removeHelper(); });
+  logPort = () => S.port;
+
+  // The popup's "Copy debug log" / "Save debug log" asks the tab it is opened on for its own
+  // lines: those not passed to the engine yet, and all of them when there is no engine.
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || msg.type !== 'page-debug-log') return undefined;
+    const v = S.video;
+    let version = null;
+    try { version = chrome.runtime.getManifest().version; } catch (e) { /* ignore */ }
+    sendResponse({
+      ok: true, entries: plog.entries(),
+      info: {
+        version, videoId: currentVideoId(), featureOn: !!S.settings.enabled, sessionActive: S.sessionActive, connected: !!S.port, engineReady: S.engineReady,
+        askedToSilence: S.takeover, hookSaysSilent: S.pageTakeover, ad: S.adShowing, helper: S.helper ? S.helper.kind : null,
+        panel: S.engineState ? { phase: S.engineState.phase, message: S.engineState.message, detail: S.engineState.detail } : null,
+        video: v ? { at: v.currentTime, duration: v.duration, paused: v.paused, readyState: v.readyState, rate: v.playbackRate, bufferedAhead: bufferedAhead(v) } : null,
+      },
+    });
+    return undefined;
+  });
 
   // ---------------------------------------------------------------- navigation
   let lastHref = null;
@@ -971,12 +1091,13 @@
       // when it started and, the address being unchanged, nothing started one again: the panel
       // sat on "Starting…" for good. It starts again when the navigation has finished, or after
       // a few seconds if that is never announced.
-      if (S.navStoppedAt && S.settings.enabled && !S.sessionActive && currentVideoId() && (navigationFinished || Date.now() - S.navStoppedAt > 5000)) startSession();
+      if (S.navStoppedAt && S.settings.enabled && !S.sessionActive && currentVideoId() && (navigationFinished || Date.now() - S.navStoppedAt > 5000)) { say('the navigation ended on the same video: starting again'); startSession(); }
       return;
     }
     lastHref = location.href;
     S.navStoppedAt = 0;
     const videoId = currentVideoId();
+    say(videoId ? 'the page is on a video' : 'the page is not on a video', { featureOn: !!S.settings.enabled, sameVideoAsBefore: videoId ? videoId === S.videoId : undefined });
     if (!videoId) { if (S.sessionActive) stopSession(); if (S.panel) { S.panel.destroy(); S.panel = null; } if (S.overlay) { S.overlay.destroy(); S.overlay = null; S.overlayBar = null; } S.videoId = null; return; }
     if (videoId !== S.videoId) {
       if (S.sessionActive) stopSession();
@@ -995,6 +1116,9 @@
 
   async function init() {
     await loadSettings();
+    let version = null;
+    try { version = chrome.runtime.getManifest().version; } catch (e) { /* ignore */ }
+    say('page script ready', { version, featureOn: !!S.settings.enabled, transpose: S.settings.semitones, vocals: S.settings.vocalLevel, model: S.settings.modelId, quality: S.settings.quality, visible: document.visibilityState });
     repairQualityPreference();
     // Arm the page-world hook before waiting for anything else. YouTube can append the stream's
     // first segments -- the ones carrying the codec headers -- before DOMContentLoaded, and a

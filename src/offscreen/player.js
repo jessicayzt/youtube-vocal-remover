@@ -2,6 +2,7 @@
 // model/stores) and the player AudioWorkletNode, converts wall-clock sync points from the
 // content script into AudioContext time, and forwards parameters.
 import { SAMPLE_RATE } from './buffers.js';
+import { dlog } from './dlog.js';
 
 const RESTART_MIN_INTERVAL_MS = 10000;
 
@@ -58,7 +59,11 @@ export class Player {
       if (!current()) { ctx.close().catch(() => {}); return; }
       this.ctx = ctx; this.lastLevelAt = 0; this.levelCtxTime = 0;
       // closed behind our back (the audio service went away, a device was lost): build a new one
-      ctx.onstatechange = () => { if (this.ctx === ctx && ctx.state === 'closed') this.restart('the audio output was closed'); };
+      ctx.onstatechange = () => {
+        if (this.ctx !== ctx) return;
+        dlog('player', 'the audio context is now ' + ctx.state);
+        if (ctx.state === 'closed') this.restart('the audio output was closed');
+      };
       await ctx.audioWorklet.addModule(chrome.runtime.getURL('src/offscreen/player-worklet.js'));
       if (!current()) return;
       this.node = new AudioWorkletNode(ctx, 'vrx-player', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
@@ -70,7 +75,11 @@ export class Player {
           else if (d.type === 'error') { this.error = d.message; reject(new Error(d.message)); }
           else if (d.type === 'level') {
             this.lastLevelAt = Date.now(); this.levelCtxTime = ctx.currentTime;
+            if (d.events && this.onEvents) this.onEvents(d.events, this.bound, ctx.currentTime);
             if (this.onLevel) this.onLevel(d, this.bound);
+          } else if (d.type === 'events') {
+            // what the playback thread did since its last report (it sends this once it has gone idle)
+            if (this.onEvents) this.onEvents(d.events, this.bound, ctx.currentTime);
           } else if (d.type === 'runtime-error') {
             this.error = d.message;
             console.error('[VocalRemover] playback thread error:', d.message);
@@ -84,6 +93,11 @@ export class Player {
       if (ctx.state !== 'running') throw new Error('AudioContext is ' + ctx.state);
       this.ready = true;
       this.error = null;
+      dlog('player', 'audio output ready', {
+        sampleRate: ctx.sampleRate, baseLatencyMs: (ctx.baseLatency || 0) * 1000, outputLatencyMs: (ctx.outputLatency || 0) * 1000,
+        shifterLatencyMs: this.latency ? ((this.latency.inputLatency || 0) + (this.latency.outputLatency || 0)) * 1000 : undefined,
+        startedInMs: Date.now() - this.initStartedAt, restarts: this.restarts,
+      });
       if (this.onReady) this.onReady();
     })();
     this.readyPromise.catch((e) => { if (!current()) return; this.error = String(e && e.message || e); console.error('[VocalRemover] player init failed', e); });
@@ -108,6 +122,7 @@ export class Player {
     }
     if (!this.ctx || this.ctx.state === 'running' || this.ctx.state === 'closed' || this.resuming) return;
     this.resuming = true;
+    dlog('player', 'the audio context was ' + this.ctx.state + ': resuming it');
     this.ctx.resume().catch(() => {}).finally(() => { this.resuming = false; });
   }
 
@@ -133,6 +148,7 @@ export class Player {
   rebind(session) {
     if (!this.ready) return;
     this.bound = null;
+    dlog('player', 'sending the stores to the playback thread again', null, session ? session.videoId : undefined);
     if (this.onReset) this.onReset();
     this.bind(session);
   }
@@ -141,6 +157,7 @@ export class Player {
     if (!this.ready) return;
     if (this.bound !== session) {
       this.bound = session;
+      dlog('player', 'the playback thread gets this video\'s stores', null, session.videoId);
       this.node.port.postMessage({ type: 'buffers', ...session.buffers.shareable() });
     }
     // always: a session re-activated with settings changed meanwhile must not keep playing with the old ones
@@ -159,15 +176,21 @@ export class Player {
    * and the playback thread weighs several of them before it believes one; anything else is the
    * player saying that it moved (play, pause, seek, speed), which is followed at once.
    */
-  sync(session, { mediaTime, wall, rate, playing, reason }) {
+  sync(session, { mediaTime, wall, rate, playing, reason, started }) {
     if (!this.ready || this.bound !== session) return;
     const ctxTime = heardCtxTime({
       ts: typeof this.ctx.getOutputTimestamp === 'function' ? this.ctx.getOutputTimestamp() : null,
       perfNow: performance.now(), currentTime: this.ctx.currentTime,
       latency: (this.ctx.baseLatency || 0) + (this.ctx.outputLatency || 0), ageMs: Date.now() - wall,
     });
-    const soft = reason === 'timeupdate' || reason === 'tick';
-    this.node.port.postMessage({ type: 'sync', mediaTime, ctxTime, rate, playing, soft });
+    // The player itself starting or carrying on, as opposed to a reading taken of a player that
+    // is already running: its clock then starts late, which the playback thread allows for. That
+    // is what play, playing and seeked say -- and whatever report is the first to find the video
+    // playing again (`started`), unless it is one of ours taken at a moment of our own choosing.
+    const ours = reason === 'start' || reason === 'state' || reason === 'element' || reason === 'resync' || reason === 'tick';
+    const fresh = !!playing && (reason === 'play' || reason === 'playing' || reason === 'seeked' || (!!started && !ours));
+    const soft = (reason === 'timeupdate' || reason === 'tick') && !fresh;
+    this.node.port.postMessage({ type: 'sync', mediaTime, ctxTime, rate, playing, soft, fresh });
   }
 
   /** Copy PCM into the playback thread when it cannot see the shared stores. */

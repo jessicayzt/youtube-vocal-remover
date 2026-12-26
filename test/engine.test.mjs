@@ -8,7 +8,8 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { FakeIDBFactory } from './helpers/fake-idb.mjs';
 
-for (const f of ['ranges', 'base64', 'gate']) vm.runInThisContext(readFileSync(new URL(`../src/shared/${f}.js`, import.meta.url), 'utf8'));
+for (const f of ['ranges', 'base64', 'gate', 'log']) vm.runInThisContext(readFileSync(new URL(`../src/shared/${f}.js`, import.meta.url), 'utf8'));
+console.debug = () => {}; // the engine's debug log prints each line there; not wanted in the test output
 const idb = new FakeIDBFactory();
 globalThis.indexedDB = idb;
 globalThis.OfflineAudioContext = class { async decodeAudioData() { throw new Error('no decoding here'); } };
@@ -82,7 +83,7 @@ test('Clear cache forgets what the engine holds in memory as well as on disk, an
   const s1 = engine.sessions.get('vidA');
   finish(s1);
   await s1.persist();
-  assert.deepEqual(diskKeys(), ['v7|vidA|inst_hq_5|high', 'v7|vidA|mix']);
+  assert.deepEqual(diskKeys(), ['v8|vidA|inst_hq_5|high', 'v8|vidA|mix']);
   p1.emit({ type: 'sync', mediaTime: 1, wall: Date.now(), rate: 1, playing: true });
   await until(() => p1.has('takeover'), 'the hand-over');
 
@@ -300,4 +301,71 @@ test('with no other page open, the engine stays with the session whose page left
   for (let i = 0; i < 10; i++) await tick();
   assert.ok(engine.active === a);
   await reset();
+});
+
+// ------------------------------------------------------------------ the debug log
+const dlog = globalThis.VRX.dlog;
+
+test("a page's own lines, passed over its connection, are kept in the engine's log whatever state its session is in", async () => {
+  await reset();
+  const port = connect();
+  // before any hello: there is no session yet, and the lines are kept all the same
+  port.emit({ type: 'log', entries: [{ t: Date.now(), o: 'ptest', n: 1, s: 'page', m: 'session starting', v: 'vidLOG' }, 'not an entry'] });
+  assert.ok(dlog.entries().some((e) => e.o === 'ptest' && e.s === 'page' && e.m === 'session starting' && e.v === 'vidLOG'));
+  port.close();
+});
+
+test("the service worker's lines are kept in the engine's log too", async () => {
+  await runtimeMessage({ type: 'engine-log', entries: [{ t: Date.now(), o: 'wtest', n: 1, s: 'worker', m: 'Clear cache: passed to the engine' }] });
+  assert.ok(dlog.entries().some((e) => e.o === 'wtest' && e.m === 'Clear cache: passed to the engine'));
+});
+
+test('the popup gets the whole log and the state of the engine', async () => {
+  await reset();
+  const port = await open('vidDBG');
+  const res = await runtimeMessage({ type: 'engine-debug-log' });
+  assert.equal(res.ok, true);
+  const said = res.entries.filter((e) => e.v === 'vidDBG').map((e) => e.s + ': ' + e.m);
+  assert.ok(said.includes('engine: a page says hello'), said.join(' | '));
+  assert.ok(said.includes('engine: session created'));
+  assert.ok(said.includes('session: page attached'));
+  assert.ok(said.includes('engine: the audio output goes to this video'));
+  const s = res.info.sessions.find((x) => x.videoId === 'vidDBG');
+  assert.ok(s && s.pageAttached === true && s.complete === false && s.hasOutput === true);
+  assert.equal(s.settings.semitones, 3);
+  assert.equal(res.info.audio.ready, true);
+  assert.equal(res.info.active, 'vidDBG');
+  assert.doesNotThrow(() => JSON.stringify(res), 'it crosses to the popup as a message');
+  port.close();
+});
+
+test('Clear cache leaves its trail in the log: what was let go, and that it finished', async () => {
+  await reset();
+  const port = await open('vidTRAIL');
+  const mark = dlog.size;
+  await runtimeMessage({ type: 'engine-clear-cache' });
+  await idb.idle();
+  const after = dlog.entries().slice(mark);
+  const begun = after.find((e) => e.m.startsWith('clear cache: letting go'));
+  assert.ok(begun && begun.d.videos === 'vidTRAIL' && begun.d.pagesTold === 1);
+  assert.ok(after.some((e) => e.s === 'session' && e.v === 'vidTRAIL' && e.m.startsWith('session let go')));
+  assert.ok(after.some((e) => e.s === 'cache' && e.m === 'emptied'));
+  const done = after.find((e) => e.m === 'clear cache: finished');
+  assert.ok(done && done.d.ok === true && done.d.sessionsNow === 0);
+  port.close();
+});
+
+test('what the playback thread reports is logged at the time of day it happened', async () => {
+  await reset();
+  const port = await open('vidWK');
+  const s = engine.sessions.get('vidWK');
+  const now = Date.now();
+  // the thread says when on its own clock: here, half a second before the report arrived
+  engine.player.onEvents([{ e: 'start', t: 10, at: 3, transpose: 3, pitchShifter: true }, { e: 'pitch shifter emptied and primed', t: 10, transpose: 3 }, 'junk'], s, 10.5);
+  const [start, reset1] = dlog.entries().filter((e) => e.s === 'worklet' && e.v === 'vidWK').slice(-2);
+  assert.equal(start.m, 'start');
+  assert.deepEqual(start.d, { at: 3, transpose: 3, pitchShifter: true });
+  assert.ok(Math.abs(start.t - (now - 500)) < 100, 'placed half a second back');
+  assert.equal(reset1.m, 'pitch shifter emptied and primed');
+  port.close();
 });

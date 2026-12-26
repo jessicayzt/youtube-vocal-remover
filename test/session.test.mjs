@@ -665,3 +665,221 @@ test('a model switch on a session that is let go meanwhile ends there', async ()
   assert.equal(s.switching, false, 'the switch has ended');
   assert.ok(loads - before <= 1, `and did not start over (${loads - before} cache reads)`);
 });
+
+// ------------------------------------------------------------------ the debug log
+test('the takeover leaves its steps in the debug log, in order: asked, confirmed, audible', async () => {
+  vm.runInThisContext(readFileSync(new URL('../src/shared/log.js', import.meta.url), 'utf8'));
+  const log = globalThis.VRX.dlog = globalThis.VRX.log.createLog({ origin: 'e' });
+  try {
+    const engine = makeEngine();
+    const s = new Session(engine, { videoId: 'vlog', duration: 10, title: 't' });
+    const port = makePort();
+    await s.attachController(port, { settings: { enabled: true, semitones: 3, vocalLevel: 0, modelId: 'inst_hq_5', quality: 'high' } });
+    s.buffers.mixReady.fill(1); s.buffers.instReady.fill(1);
+    const said = () => log.entries().filter((e) => e.s === 'session' && e.v === 'vlog').map((e) => e.m);
+    s.onControllerMessage({ type: 'sync', reason: 'playing', mediaTime: 1, wall: Date.now(), rate: 1, playing: true, takeover: false });
+    assert.ok(said().includes('player: playing'), said().join(' | '));
+    assert.ok(said().includes('asking the page for its audio'));
+    assert.ok(!said().includes('engine audible'), 'not audible before the page has confirmed');
+    s.onControllerMessage({ type: 'vol', volume: 0.8, muted: false, takeover: true });
+    const lines = said();
+    const asked = lines.indexOf('asking the page for its audio'), confirmed = lines.indexOf('the page confirms its own audio is silent'), audible = lines.indexOf('engine audible');
+    assert.ok(asked >= 0 && confirmed > asked && audible > confirmed, lines.join(' | '));
+    const why = log.entries().find((e) => e.m === 'asking the page for its audio');
+    assert.equal(why.d.why, 'audio is at hand at the playhead');
+    // and the way back: the page detaches
+    s.detachController(port);
+    const after = said();
+    assert.ok(after.indexOf('giving the page its audio back') > audible);
+    assert.ok(after.indexOf('engine silent') > audible);
+    assert.ok(after.includes('page detached'));
+  } finally { delete globalThis.VRX.dlog; }
+});
+
+test('a session writes nothing, and breaks nothing, where there is no debug log', async () => {
+  assert.equal(globalThis.VRX.dlog, undefined);
+  const engine = makeEngine();
+  const s = new Session(engine, { videoId: 'vnolog', duration: 10, title: 't' });
+  const port = makePort();
+  await s.attachController(port, { settings: { enabled: true, semitones: 0, vocalLevel: 0, modelId: 'inst_hq_5', quality: 'high' } });
+  s.onControllerMessage({ type: 'sync', reason: 'playing', mediaTime: 1, wall: Date.now(), rate: 1, playing: true, takeover: false });
+  assert.equal(typeof s.debugInfo().videoId, 'string');
+  s.detachController(port);
+});
+
+// ------------------------------------------------------------------ the background fetch, as the panel tells it
+// From a real run: after "Clear cache" the first two ways of fetching in the background never
+// started, the panel said "Waiting for more audio to be fetched…" for two minutes, and it read
+// as stuck. A sign of life from the helper's player used to be enough to drop the "starting"
+// line; now only its audio is, and a later attempt says which attempt it is.
+test('until a background fetch attempt delivers audio, the panel says that it is being tried, and which attempt it is', async () => {
+  const engine = makeEngine();
+  const s = new Session(engine, { videoId: 'vhelp', duration: 60, title: 't' });
+  const port = makePort();
+  await s.attachController(port, { settings: { enabled: true, semitones: 0, vocalLevel: 0, modelId: 'inst_hq_5', quality: 'high' } });
+  s.jobState = 'waiting';
+  assert.equal(s.snapshot().detail, 'Waiting for more audio to be fetched…');
+  const helper = makePort();
+  s.onControllerMessage({ type: 'embed-started', kind: 'embed-nocookie', attempt: 1, of: 4 });
+  s.attachCapture(helper, { source: 'embed' });
+  assert.equal(s.snapshot().detail, 'Starting the background fetch (cookieless embed)…');
+  // its player is alive and says so, but nothing has been fetched through it
+  s.onCaptureMessage(helper, { type: 'embed', event: 'progress', paused: true, readyState: 0, currentTime: 0, buffered: [], fetchedTo: 0, duration: 60 });
+  assert.equal(s.snapshot().detail, 'Starting the background fetch (cookieless embed)…', 'a sign of life is not audio');
+  assert.equal(port.sent.filter((m) => m.type === 'embed-progress').length, 0, 'and the page is not told that it is delivering');
+  // that way is given up on; the next one starts
+  s.detachCapture(helper);
+  const helper2 = makePort();
+  s.onControllerMessage({ type: 'embed-started', kind: 'watch-iframe', attempt: 3, of: 4 });
+  s.attachCapture(helper2, { source: 'embed' });
+  assert.equal(s.snapshot().detail, 'Fetching the rest of the audio in the background: attempt 3 of 4 (hidden watch page)…');
+  // its audio arrives
+  s.store.ingest = () => 1; s.decoder.pump = () => {};
+  s.onCaptureMessage(helper2, { type: 'seg', key: 'k', mime: 'audio/webm', b64: 'AAAA' });
+  const told = port.sent.filter((m) => m.type === 'embed-progress');
+  assert.equal(told.length, 1);
+  assert.equal(told[0].audio, true, 'the page hears that audio is arriving, which is what it remembers this way of fetching by');
+  assert.equal(s.snapshot().detail, 'Waiting for more audio to be fetched…', 'the attempt line has done its job');
+  s.detachController(port);
+});
+
+test('what the background fetch player says about itself is logged when it changes, not on every report', async () => {
+  vm.runInThisContext(readFileSync(new URL('../src/shared/log.js', import.meta.url), 'utf8'));
+  const log = globalThis.VRX.dlog = globalThis.VRX.log.createLog({ origin: 'e' });
+  try {
+    const engine = makeEngine();
+    const s = new Session(engine, { videoId: 'vdiag', duration: 60, title: 't' });
+    const port = makePort(), helper = makePort();
+    await s.attachController(port, { settings: { enabled: true, semitones: 0, vocalLevel: 0, modelId: 'inst_hq_5', quality: 'high' } });
+    s.onControllerMessage({ type: 'embed-started', kind: 'embed-iframe', attempt: 2, of: 4 });
+    s.attachCapture(helper, { source: 'embed' });
+    const report = { type: 'embed', event: 'progress', paused: true, readyState: 0, networkState: 0, currentTime: 0, buffered: [], fetchedTo: 0, duration: 60, state: -1, source: 'none', appends: 0, audioAppends: 0, sourceBuffers: 0, kicks: 3, autoplay: false, text: 'Video unavailable' };
+    for (let i = 0; i < 5; i++) s.onCaptureMessage(helper, report);
+    const lines = () => log.entries().filter((e) => e.m.startsWith('background fetch player'));
+    assert.equal(lines().length, 1, 'the same state five times is one line');
+    const d = lines()[0].d;
+    assert.equal(lines()[0].m, 'background fetch player: paused');
+    assert.deepEqual({ kind: d.kind, readyState: d.readyState, playerState: d.playerState, mediaFrom: d.mediaFrom, audioAppends: d.audioAppends, playAttempts: d.playAttempts, autoplayAllowed: d.autoplayAllowed, deliveredToEngine: d.deliveredToEngine, pageSays: d.pageSays },
+      { kind: 'embed-iframe', readyState: 0, playerState: -1, mediaFrom: 'none', audioAppends: 0, playAttempts: 3, autoplayAllowed: false, deliveredToEngine: false, pageSays: 'Video unavailable' });
+    s.detachController(port);
+  } finally { delete globalThis.VRX.dlog; }
+});
+
+test('what was processed from audio decoded without its lead-in is processed again once it has been decoded properly', async () => {
+  const engine = makeEngine();
+  const s = new Session(engine, { videoId: 'vcold', duration: 60, title: 't' });
+  const port = makePort();
+  await s.attachController(port, { settings: { enabled: true, semitones: 0, vocalLevel: 0, modelId: 'inst_hq_5', quality: 'high' } });
+  s.buffers.mixReady.fill(1); s.buffers.instReady.fill(1);
+  const asked = engine.separator.requests.length;
+  const from = 44100 * 10, to = from + 4410; // 100 ms rewritten at 0:10
+  s.onDecodeProgress({ decoded: [[0, 60]], rewrote: [[from, to]] });
+  const b0 = Math.floor(from / 1024), b1 = Math.floor((to - 1) / 1024);
+  for (let blk = b0; blk <= b1; blk++) assert.equal(s.buffers.instReady[blk], 0, 'block ' + blk + ' is to be processed again');
+  assert.equal(s.buffers.instReady[b0 - 1], 1, 'and nothing before it');
+  assert.equal(s.buffers.instReady[b1 + 1], 1, 'or after it');
+  assert.ok(engine.separator.requests.length > asked, 'the job is told there is work again');
+  assert.equal(s.complete, false);
+  // nothing processed there yet: nothing to redo, and the job is left alone
+  const s2 = new Session(makeEngine(), { videoId: 'vcold2', duration: 60, title: 't' });
+  await s2.attachController(makePort(), { settings: { enabled: true, semitones: 0, vocalLevel: 0, modelId: 'inst_hq_5', quality: 'high' } });
+  s2.buffers.mixReady.fill(1);
+  const cancels = s2.engine.separator.cancels;
+  s2.onDecodeProgress({ decoded: [[0, 60]], rewrote: [[from, to]] });
+  assert.equal(s2.engine.separator.cancels, cancels, 'no job is interrupted for it');
+  s.detachController(port);
+});
+
+// From a debug log: YouTube's player gave a video's length as 232 s right after autoplay had moved
+// on to it, and as 232.161 s after a page load (and 267 against 266.941 for another). The track
+// saved under the one was "there, for another length: not used" under the other.
+test('a track saved when the video was reported a fraction of a second longer or shorter is this video\'s track', async () => {
+  const saved = stores(232.161, (x, blk, a) => { a.mixL[x] = a.mixR[x] = tone(x); a.instL[x] = a.instR[x] = 7 + (x % 5); });
+  const record = (st) => ({
+    mix: { totalSamples: st.n, mixL: st.mixL.buffer, mixR: st.mixR.buffer, mixReady: new Uint8Array(st.nb).fill(1).buffer },
+    inst: { totalSamples: st.n, instL: st.instL.buffer, instR: st.instR.buffer, instReady: new Uint8Array(st.nb).fill(1).buffer, complete: true },
+  });
+  const cacheOf = (rec) => ({ load: async (k) => (k.endsWith('|mix') ? rec.mix : rec.inst), save: async () => true, touch() {}, clear() {} });
+  const open = async (rec, duration) => {
+    const engine = makeEngine({ cache: cacheOf(rec) });
+    const s = new Session(engine, { videoId: 'len', duration, title: 't' });
+    const p = makePort();
+    await s.attachController(p, { settings: v10 });
+    return { s, p, engine };
+  };
+  // saved at 232.161 s, opened as 232 s: the last 0.161 s is left off
+  let { s, p, engine } = await open(record(saved), 232);
+  assert.equal(s.totalSamples, 232 * SR);
+  assert.equal(s.complete, true, 'the whole track is there');
+  assert.equal(s.fromCache, true);
+  assert.equal(s.decoder.isComplete(), true, 'nothing is left to fetch');
+  assert.equal(engine.separator.requests.length, 0, 'and nothing to process');
+  for (const x of [0, 12345, s.totalSamples - 1]) { assert.equal(s.buffers.mixL[x], saved.mixL[x]); assert.equal(s.buffers.instL[x], saved.instL[x]); }
+  s.detachController(p);
+  // saved at 232 s, opened as 232.161 s: it ends in silence, and counts as finished all the same
+  const shorter = stores(232, (x, blk, a) => { a.mixL[x] = a.mixR[x] = tone(x); a.instL[x] = a.instR[x] = 7 + (x % 5); });
+  ({ s, p, engine } = await open(record(shorter), 232.161));
+  assert.equal(s.totalSamples, Math.round(232.161 * SR));
+  assert.equal(s.complete, true);
+  assert.equal(s.decoder.isComplete(), true);
+  assert.equal(engine.separator.requests.length, 0);
+  assert.equal(s.buffers.instL[shorter.n - 1], shorter.instL[shorter.n - 1]);
+  assert.equal(s.buffers.mixL[shorter.n + 100], 0, 'past the saved end: silence');
+  assert.equal(s.buffers.instL[s.totalSamples - 1], 0);
+  s.detachController(p);
+  // a record that is not finished stays unfinished past its end
+  const half = record(shorter);
+  half.inst.instReady = new Uint8Array(shorter.nb).fill(1).fill(0, shorter.nb - 40).buffer; half.inst.complete = false;
+  ({ s, p, engine } = await open(half, 232.161));
+  assert.equal(s.complete, false);
+  assert.equal(s.buffers.instReady[s.buffers.numBlocks - 1], 0, 'what lies past its end is as unfinished as its last block');
+  assert.ok(engine.separator.requests.includes(s), 'the rest is processed');
+  s.detachController(p);
+  // another video's length altogether is still not used
+  ({ s, p, engine } = await open(record(saved), 233));
+  assert.equal(s.complete, false);
+  assert.equal(s.buffers.countReady(s.buffers.mixReady), 0);
+  s.detachController(p);
+});
+
+// From the debug logs: an embedded player that never started was waited for until its half
+// minute was up, twenty play attempts and twenty seconds after it had become plain that it would not.
+test('the page is told when the background fetch player has been asked to play as often as it will be and has loaded nothing', async () => {
+  const engine = makeEngine();
+  const s = new Session(engine, { videoId: 'inert', duration: 10, title: 't' });
+  const p = makePort();
+  await s.attachController(p, { settings: v10 });
+  const helper = makePort();
+  s.capturePorts.set(helper, { id: 'h1' });
+  s.onControllerMessage({ type: 'embed-started', kind: 'embed-nocookie', attempt: 1, of: 4 });
+  const report = (extra) => s.onCaptureMessage(helper, { type: 'embed', event: 'progress', paused: true, readyState: 0, networkState: 0, state: -1, source: 'none', sourceBuffers: 0, appends: 0, audioAppends: 0, ...extra });
+  const keepalives = () => p.sent.filter((m) => m.type === 'embed-keepalive');
+  report({ kicks: 5 });
+  assert.equal(keepalives().pop().inert, undefined, 'still being asked to play');
+  report({ kicks: 20 });
+  assert.equal(keepalives().pop().inert, true);
+  report({ kicks: 20, networkState: 2, source: 'blob' });
+  assert.equal(keepalives().pop().inert, undefined, 'it has started loading after all');
+  s.detachController(p);
+});
+
+// From a later debug log: after every seek the clock was "moved" by the start lag at the moment of
+// the start, because the periodic report that came just before 'seeked' had started playback.
+test('the engine is told which report is the first to find the video playing again', async () => {
+  const engine = makeEngine();
+  const s = new Session(engine, { videoId: 'first', duration: 100, title: 't' });
+  const p = makePort();
+  await s.attachController(p, { settings: v10 });
+  const sync = (reason, mediaTime, playing) => { s.onControllerMessage({ type: 'sync', reason, mediaTime, wall: Date.now(), rate: 1, playing, takeover: false }); return engine.player.syncs[engine.player.syncs.length - 1]; };
+  assert.equal(sync('start', 1.0, true).started, undefined, 'the reading taken on attaching: nothing came before it');
+  assert.equal(sync('timeupdate', 1.2, true).started, undefined, 'carrying on');
+  assert.equal(sync('pause', 1.3, false).started, undefined);
+  assert.equal(sync('seeking', 60, false).started, undefined);
+  assert.equal(sync('timeupdate', 60, true).started, true, 'the periodic report that comes before seeked is the first to find it playing');
+  assert.equal(sync('seeked', 60, true).started, undefined, 'the event after it is the same start: its reason says so already');
+  assert.equal(sync('playing', 60.002, true).started, undefined);
+  assert.equal(sync('pause', 61, false).started, undefined);
+  assert.equal(sync('play', 61.05, true).started, true);
+  assert.equal(s.lastSync.started, undefined, 'the mark is for the audio output only: the session keeps the report as the page sent it');
+  s.detachController(p);
+});

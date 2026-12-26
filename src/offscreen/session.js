@@ -3,6 +3,7 @@
 // status broadcast to the controller content script.
 import { TrackBuffers, SAMPLE_RATE, BLOCK_SIZE, INT16_SCALE } from './buffers.js';
 import { SegmentStore, IncrementalDecoder } from './decoder.js';
+import { dlog } from './dlog.js';
 
 const R = globalThis.VRX.ranges;
 const b64 = globalThis.VRX.b64;
@@ -23,8 +24,12 @@ const b64 = globalThis.VRX.b64;
  * v7: the decoder could leave one sample at the end of a decode run unwritten, and the last
  * second of a track silent, both marked decoded; the instrumental made from such a mixture
  * carries the tick or the cut for good.
+ * v8: three flaws in where decoded audio was put, each found in a debug log of a real run. The
+ * first window of a stream ended 8 ms before the next began (silence, 20 s in); the last one sat
+ * a few milliseconds late; and a run that began mid-video kept the notch of its cold start. The
+ * mixture is stored as decoded, and the instrumental made from it carries all three.
  */
-export const CACHE_VERSION = 'v7';
+export const CACHE_VERSION = 'v8';
 const STATE_INTERVAL_MS = 250;
 const PERSIST_INTERVAL_MS = 180000; // a persist copies the whole track: for an hour of audio, well over a gigabyte
 const QUALITY = {
@@ -47,6 +52,31 @@ const SILENT_LOOKAHEAD_S = 0.75;       // sound this close ahead ends a hand-bac
 const TAKEOVER_RESEND_MS = 1000;       // a page that is not in the state it was told is told again, this often at most
 const SYNC_JUMP_S = 1;                 // a position this far from where the last report put it is a seek (or a loop)
 const BLOB_SLICE = 1 << 20;            // samples copied at a time when a store is saved
+const SAME_LENGTH_S = 0.5;             // a saved track this close in length is this video's (see fitSamples)
+
+/**
+ * YouTube's player gives a video's length to the millisecond most of the time, and rounded to a
+ * whole second for a while after it has moved on to another video without a page load (autoplay,
+ * a playlist, Back). A debug log of a real run has 232 for a video of 232.161 s, and 267 for one
+ * of 266.941 s. A track saved under the one length was "there, for another length: not used"
+ * under the other, and fetched and processed all over again. The same video within half a second
+ * is the same track: what was saved is cut, or carried on with silence, to this session's length.
+ * (All that can differ is the last half second, and nothing is there to be fetched for it.)
+ */
+function fitSamples(saved, total) {
+  if (saved.length === total) return saved;
+  const out = new Int16Array(total);
+  out.set(saved.subarray(0, Math.min(saved.length, total)));
+  return out;
+}
+/** The same for a bitmap of finished blocks: what lies past the saved track's end is as finished as its last block was. */
+function fitBitmap(saved, numBlocks) {
+  if (saved.length === numBlocks) return saved;
+  const out = new Uint8Array(numBlocks);
+  out.set(saved.subarray(0, Math.min(saved.length, numBlocks)));
+  if (saved.length && saved.length < numBlocks) out.fill(saved[saved.length - 1], saved.length);
+  return out;
+}
 
 /** A copy of a ready bitmap read with atomic loads: every block it shows ready has its samples in place. */
 function snapshotBitmap(bitmap) {
@@ -93,6 +123,7 @@ export class Session {
     this.buffers = new TrackBuffers(this.totalSamples);
     this.store = new SegmentStore();
     this.decoder = new IncrementalDecoder(this.store, this.buffers, (p) => this.onDecodeProgress(p));
+    this.store.videoId = videoId; this.decoder.videoId = videoId; // for their lines in the debug log
     this.settings = { enabled: true, vocalLevel: 0, semitones: 0, modelId: engine.registry.default, quality: 'high' };
     this.controller = null;
     this.capturePorts = new Map(); // port -> { id }
@@ -135,6 +166,9 @@ export class Session {
 
   send(msg) { if (this.controller) { try { this.controller.postMessage(msg); } catch (e) { /* port gone */ } } }
 
+  /** A line in the debug log about this video (see dlog.js). */
+  log(msg, data) { dlog('session', msg, data, this.videoId); }
+
   forwardToCapture(msg) { for (const port of this.capturePorts.keys()) { try { port.postMessage(msg); } catch (e) { /* port gone */ } } }
 
   /**
@@ -155,9 +189,11 @@ export class Session {
     // Let go (the cache was cleared) between this page's hello and now: it starts over with a
     // new session, as the pages that were attached at that moment were told to. Left to attach
     // here, it would wait for a plan that never comes.
-    if (this.dropped) { try { port.postMessage({ type: 'cache-cleared' }); } catch (e) { /* that page is gone */ } return; }
+    if (this.dropped) { this.log('a page reached a session already let go: it is told to start over'); try { port.postMessage({ type: 'cache-cleared' }); } catch (e) { /* that page is gone */ } return; }
     const displaced = this.controller && this.controller !== port ? this.controller : null;
+    const firstAttach = !this.cacheLoaded;
     this.controller = port;
+    if (displaced) this.log('another page took this video over; the earlier one is told');
     // One page drives a video. A second tab on the same video takes it over, and the first is told
     // so, instead of both steering one playback clock (and the first one's panel freezing).
     if (displaced) { try { displaced.postMessage({ type: 'displaced' }); } catch (e) { /* that page is gone */ } }
@@ -186,8 +222,8 @@ export class Session {
     }
     // a cache that does not answer must not hold the session hostage: go ahead without it
     await withTimeout(this.cacheLoaded, 20000);
-    if (this.controller !== port) return;
-    if (this.dropped) { try { port.postMessage({ type: 'cache-cleared' }); } catch (e) { /* that page is gone */ } return; }
+    if (this.controller !== port) { this.log('the page that was attaching is no longer the one driving this video'); return; }
+    if (this.dropped) { this.log('let go while a page was attaching: it is told to start over'); try { port.postMessage({ type: 'cache-cleared' }); } catch (e) { /* that page is gone */ } return; }
     // The settings the page brings are a settings change like any other. This session may have
     // lived on in the engine since its last controller (the engine keeps a few), with the transpose
     // or model changed from elsewhere meanwhile: merged silently, the worklet kept transposing by
@@ -201,6 +237,13 @@ export class Session {
     // the one being listened to.
     try { const cur = this.engine.active; if (!cur || cur === this || !cur.playingLive) this.engine.setActive(this); } catch (e) { console.error('[VocalRemover] could not activate the session', e); }
     const needCapture = !this.decoder.isComplete();
+    this.log('page attached', {
+      heldFrom: firstAttach ? (this.fromCache ? 'the disk cache' : 'nothing (new)') : 'memory',
+      needsFetching: needCapture, complete: this.complete,
+      fetchedBlocks: this.buffers.countReady(this.buffers.mixReady), processedBlocks: this.buffers.countReady(this.buffers.instReady), blocks: this.buffers.numBlocks,
+      transpose: this.settings.semitones, vocals: this.settings.vocalLevel, model: this.settings.modelId, quality: this.settings.quality,
+      hasOutput: this.engine.active === this, outputError: playerError || undefined,
+    });
     this.send({ type: 'plan', needCapture });
     try {
       if (needCapture) this.decoder.pump();
@@ -212,8 +255,9 @@ export class Session {
 
   detachController(port) {
     if (port && this.controller !== port) return;
+    this.log('page detached', { heldAudio: this.takeover, complete: this.complete, processedBlocks: this.buffers.countReady(this.buffers.instReady), blocks: this.buffers.numBlocks });
     this.controller = null;
-    this.setTakeover(false);
+    this.setTakeover(false, 'the page detached');
     this.pageTakeover = false;
     this.stopPlayback();
     this.stopTimers();
@@ -267,18 +311,29 @@ export class Session {
     switch (m.type) {
       case 'settings': this.applySettings(m.settings); break;
       case 'sync': this.onSync(m); break;
-      case 'vol':
-        this.volume = Number.isFinite(m.volume) ? m.volume : 1; this.muted = !!m.muted;
-        if (typeof m.takeover === 'boolean') this.pageTakeover = m.takeover; // sent the moment the page has silenced (or released) itself
+      case 'vol': {
+        const volume = Number.isFinite(m.volume) ? m.volume : 1, muted = !!m.muted, now = Date.now();
+        // (debug log) a mute always; a dragged volume slider at most once a second
+        if (muted !== this.muted || (volume !== this.volume && now - (this.volLoggedAt || 0) > 1000)) { this.volLoggedAt = now; this.log('player volume', { volume, muted }); }
+        this.volume = volume; this.muted = muted;
+        if (typeof m.takeover === 'boolean' && m.takeover !== this.pageTakeover) this.notePageTakeover(m.takeover, 'volume report'); // sent the moment the page has silenced (or released) itself
         this.pushParams();
         break;
+      }
       case 'seg': this.ingestSegment('main:' + m.key, 'main', m); break;
       case 'sb-reset': case 'discontinuity': this.store.reset('main:' + m.key); break;
-      case 'embed-started': this.embed.active = true; this.embed.failed = false; this.embed.kind = m.kind || 'iframe'; this.embed.lastProgress = Date.now(); this.broadcastState(true); break;
-      case 'embed-failed': this.embed.active = false; this.embed.failed = true; this.embed.reason = m.reason || null; console.debug('[VocalRemover] background fetch unavailable:', this.embed.reason); this.broadcastState(true); break;
+      case 'embed-started':
+        this.embed.active = true; this.embed.failed = false; this.embed.kind = m.kind || 'iframe'; this.embed.lastProgress = Date.now();
+        // a new attempt: what the one before it said about itself is not true of this one
+        this.embed.progress = null; this.embed.delivered = false; this.embed.attempt = m.attempt || 1; this.embed.of = m.of || null;
+        this.embed.stateLogged = null; this.embed.stateLoggedAt = 0;
+        this.log('background fetch started', { kind: this.embed.kind, attempt: this.embed.attempt, of: this.embed.of || undefined });
+        this.broadcastState(true);
+        break;
+      case 'embed-failed': this.embed.active = false; this.embed.failed = true; this.embed.reason = m.reason || null; this.log('background fetch unavailable', { reason: this.embed.reason }); this.broadcastState(true); break;
       case 'throttle': this.forwardToCapture({ type: 'throttle', on: !!m.on }); break;
       case 'clear-cache': if (typeof this.engine.clearCache === 'function') this.engine.clearCache(); else this.engine.cache.clear(); break;
-      case 'bye': this.detachController(port || this.controller); break;
+      case 'bye': this.log('the page said goodbye'); this.detachController(port || this.controller); break;
       default: break;
     }
   }
@@ -298,7 +353,8 @@ export class Session {
         }
         // a running player is not progress; captured audio is (ingestSegment reports that). An ad
         // running its course counts too, so the wait for it is not mistaken for a stall.
-        if (m.event === 'progress') { this.embed.progress = m; this.send({ type: m.ad ? 'embed-progress' : 'embed-keepalive' }); }
+        if (m.event === 'progress' || m.event === 'ended') this.noteHelperState(m);
+        if (m.event === 'progress') { this.embed.progress = m; this.send(m.ad ? { type: 'embed-progress' } : { type: 'embed-keepalive', inert: globalThis.VRX.gate.helperInert(m) || undefined }); }
         else if (m.event === 'ended') { this.embed.ended = true; this.decoder.finish(); this.send({ type: 'embed-ended' }); }
         else if (m.event === 'alive') { this.send({ type: 'embed-alive', info: (m.stage || 'page') + ' ' + (m.top ? '(top-level tab)' : '(iframe)') }); }
         else if (m.event === 'dom') { this.embed.dom = m; this.send({ type: 'embed-dom', info: { hasPlayer: m.hasPlayer, hasVideo: m.hasVideo, title: m.title, error: m.error, text: m.text, readyState: m.readyState, size: m.size } }); }
@@ -316,14 +372,53 @@ export class Session {
     if (accepted) {
       this.dirtyMix = true;
       this.decoder.pump();
-      if (source === 'embed' && Date.now() - (this.lastEmbedSegmentPing || 0) > 1000) { this.lastEmbedSegmentPing = Date.now(); this.send({ type: 'embed-progress' }); }
+      if (source === 'embed' && !this.embed.delivered) {
+        this.embed.delivered = true;
+        this.lastEmbedSegmentPing = 0; // the page hears of the first audio at once
+        this.log('the background fetch is delivering audio', { kind: this.embed.kind, attempt: this.embed.attempt });
+      }
+      // `audio`: this is captured audio arriving, as opposed to an ad running its course
+      if (source === 'embed' && Date.now() - (this.lastEmbedSegmentPing || 0) > 1000) { this.lastEmbedSegmentPing = Date.now(); this.send({ type: 'embed-progress', audio: true }); }
     }
+  }
+
+  /**
+   * (debug log) What the hidden player of the background fetch says about itself, each time that
+   * changes: is it playing, has it loaded anything, how far has it buffered, has this frame seen
+   * any audio being appended. A helper that is alive and delivers nothing shows why here.
+   */
+  noteHelperState(m) {
+    const e = this.embed, now = Date.now();
+    // (its attempts to start, and what its page shows once it has failed to, are part of the state:
+    // left out, a player that never started was described once, before either was known)
+    const shape = [m.event, !!m.paused, m.readyState, m.networkState, !!m.ad, m.state, m.source, Math.floor((m.fetchedTo || 0) / 30), m.audioAppends > 0,
+      !m.kicks ? 'no attempts' : m.kicks >= 20 ? 'all attempts' : 'some attempts', m.text ? 'text' : ''].join('|');
+    if (shape === e.stateLogged || now - (e.stateLoggedAt || 0) < 1500) return;
+    e.stateLogged = shape; e.stateLoggedAt = now;
+    this.log('background fetch player: ' + (m.event === 'ended' ? 'has everything' : m.ad ? 'an ad is playing' : m.paused ? 'paused' : 'playing'), {
+      kind: e.kind, at: m.currentTime, bufferedTo: m.fetchedTo, ranges: Array.isArray(m.buffered) ? m.buffered.length : undefined, duration: m.duration,
+      readyState: m.readyState, networkState: m.networkState, playerState: m.state, mediaFrom: m.source,
+      audioAppends: m.audioAppends, appends: m.appends, sourceBuffers: m.sourceBuffers, playAttempts: m.kicks, autoplayAllowed: m.autoplay,
+      deliveredToEngine: !!e.delivered, pageSays: m.text || undefined,
+      playButton: m.playButton, pageVisible: m.pageVisible, frame: m.frame, playerKnowsVideo: m.playerKnowsVideo,
+    });
   }
 
   onDecodeProgress(p) {
     this.dirtyMix = true;
+    if (p.rewrote && p.rewrote.length) {
+      // Audio that was first decoded without its lead-in (capture began mid-video) has now been
+      // decoded properly. Whatever was processed from the first version holds its flaw, a few
+      // milliseconds of silence: those blocks are processed again from the audio as it is now.
+      const b = this.buffers;
+      const runs = p.rewrote.map(([from, to]) => [Math.max(0, Math.floor(from / BLOCK_SIZE)), Math.min(b.numBlocks - 1, Math.floor((to - 1) / BLOCK_SIZE))]);
+      const redone = this.clearInstrumental(runs);
+      this.log('audio first decoded without its lead-in was decoded again: what was processed from it is redone', { at: p.rewrote.map(([from]) => (from / SAMPLE_RATE).toFixed(3)).join(','), processedBlocksRedone: redone });
+      if (redone) this.engine.separator.reprocess(this);
+    }
     this.engine.separator.mixProgress(this);
     if (p.complete) {
+      this.log('the whole audio is fetched and decoded');
       this.send({ type: 'capture-complete' });
       this.forwardToCapture({ type: 'done' });
       this.embed.active = false;
@@ -339,6 +434,9 @@ export class Session {
   applySettings(next) {
     const prev = this.settings;
     this.settings = { ...prev, ...next };
+    const changed = {};
+    for (const k of Object.keys(this.settings)) if (this.settings[k] !== prev[k]) changed[k] = this.settings[k];
+    if (Object.keys(changed).length) this.log('settings changed', changed);
     this.settingsChanged(prev);
     this.broadcastState(true);
   }
@@ -351,13 +449,26 @@ export class Session {
     // again -- and anything unsaved filed under the default model's name.
     const out = this.outputFor;
     if (out && !this.switching && (out.modelId !== this.settings.modelId || out.quality !== this.settings.quality)) this.switchOutput(out);
-    if (!this.settings.enabled) { this.setTakeover(false); this.stopPlayback(); this.engine.separator.cancel(this); }
+    if (!this.settings.enabled) { this.setTakeover(false, 'switched off'); this.stopPlayback(); this.engine.separator.cancel(this); }
     else this.ensureProcessing();
     this.pushParams();
   }
 
   pushParams() {
-    if (this.engine.active === this) this.engine.player.setParams(this.playbackParams());
+    const params = this.playbackParams();
+    const active = this.engine.active === this;
+    const audible = active && params.gain > 0;
+    if (audible !== !!this.audibleLogged) {
+      this.audibleLogged = audible;
+      this.log(audible ? 'engine audible' : 'engine silent', { gain: params.gain, holdsAudio: this.takeover, pageSilent: this.pageTakeover, muted: this.muted, transpose: params.semitones, vocals: params.vocalLevel, hasOutput: active });
+    }
+    if (active) this.engine.player.setParams(params);
+  }
+
+  /** The page's word on its own audio: silent for us, or audible (see playbackParams). */
+  notePageTakeover(on, via) {
+    this.pageTakeover = !!on;
+    this.log(on ? 'the page confirms its own audio is silent' : 'the page says its own audio is audible', { via, msAfterAsking: this.takeoverSentAt ? Date.now() - this.takeoverSentAt : undefined, engineWantsAudio: this.takeover });
   }
 
   onSync(m) {
@@ -366,16 +477,25 @@ export class Session {
     const now = Date.now();
     if (m.playing && !(prev && prev.playing)) this.playingSince = now;
     if (m.ad && !this.mainAd) this.store.onAdStart('main:'); // an ad began: take back what it may have appended unflagged
+    if (!!m.ad !== this.mainAd) this.log(m.ad ? 'an ad began' : 'the ad ended');
     this.mainAd = !!m.ad;
     if (!Number.isFinite(m.mediaTime)) return;
     // what the page says its own audio is doing right now (see playbackParams)
     const pageSays = typeof m.takeover === 'boolean' ? m.takeover : null;
-    if (pageSays !== null && pageSays !== this.pageTakeover) { this.pageTakeover = pageSays; this.pushParams(); }
+    // (debug log) what the player did -- play, pause, seek, stall, speed -- but not its periodic
+    // position reports; a burst (scrubbing) is cut short
+    if (m.reason && m.reason !== 'timeupdate' && m.reason !== 'tick') {
+      const w = this.syncLog || (this.syncLog = { since: 0, n: 0, skipped: 0 });
+      if (now - w.since > 2000) { if (w.skipped) this.log(`(${w.skipped} more player events in that burst not shown)`); w.since = now; w.n = 0; w.skipped = 0; }
+      if (w.n++ < 16) this.log('player: ' + m.reason, { at: m.mediaTime, playing: !!m.playing, rate: m.rate !== 1 ? m.rate : undefined, ad: m.ad ? true : undefined, pageSilent: pageSays === null ? undefined : pageSays, reportAgeMs: now - m.wall });
+      else w.skipped++;
+    }
+    if (pageSays !== null && pageSays !== this.pageTakeover) { this.notePageTakeover(pageSays, 'position report'); this.pushParams(); }
     // The video is not where the last report put it (a seek, a loop, a replay): what was decided
     // about that place in the track does not hold for this one.
     if (prev && Number.isFinite(prev.mediaTime)) {
       const expected = prev.playing ? prev.mediaTime + Math.max(0, (m.wall - prev.wall) / 1000) * (prev.rate || 1) : prev.mediaTime;
-      if (Math.abs(m.mediaTime - expected) > SYNC_JUMP_S) this.onPositionJump();
+      if (Math.abs(m.mediaTime - expected) > SYNC_JUMP_S) { this.log('the video jumped', { from: expected, to: m.mediaTime }); this.onPositionJump(); }
     }
     if (m.playing && this.settings.enabled) {
       // What starts playing takes the audio output. What merely carries on playing does not take
@@ -386,7 +506,12 @@ export class Session {
       // a context Chrome suspended (output device change, idle policy) comes back on resume()
       if (!this.engine.player.running) this.engine.player.ensureRunning();
     }
-    if (this.engine.active === this) this.engine.player.sync(this, m);
+    // The first report to say the video is playing again is the player starting, whatever made the
+    // page send it. After a seek that is a periodic report, which comes just before 'seeked' does:
+    // a debug log had the playback thread start on it as on any reading of a running player, and
+    // put right a moment later by the event ("clock moved ... -44 ms" at every seek, unheard).
+    const started = !!m.playing && !!prev && !prev.playing;
+    if (this.engine.active === this) this.engine.player.sync(this, started ? { ...m, started: true } : m);
     const block = Math.floor((m.mediaTime * SAMPLE_RATE) / BLOCK_SIZE);
     const playing = !!m.playing && !m.ad;
     if (this.lastPriorityBlock === null || Math.abs(block - this.lastPriorityBlock) > 200 || now - this.lastPriorityAt > 2000 || playing !== this.lastPacePlaying) {
@@ -397,6 +522,7 @@ export class Session {
     // A page that is not in the state it was last told -- a message lost on the way, the player
     // moved to another element and released the old one -- is told again.
     if (pageSays !== null && pageSays !== this.takeover && now - this.takeoverSentAt > TAKEOVER_RESEND_MS) {
+      this.log('the page is not in the state it was told: telling it again', { wantPageSilent: this.takeover, pageSilent: pageSays, msSinceLastTold: now - this.takeoverSentAt });
       this.takeoverSentAt = now;
       this.send({ type: 'takeover', on: this.takeover });
     }
@@ -431,12 +557,13 @@ export class Session {
     // Nobody to hold the audio for. This is reached from progress events too, which arrive
     // whether a page is attached or not: decided without one, "we hold the audio" was recorded
     // with no page to tell, the next page was never told, and it played on top of us.
-    if (!this.controller || this.dropped) { this.setTakeover(false); return; }
-    if (now < this.silenceUntil) { this.setTakeover(false); return; }
+    if (!this.controller || this.dropped) { this.setTakeover(false, 'no page attached'); return; }
+    if (now < this.silenceUntil) { this.setTakeover(false, 'holding off after a hand-back'); return; }
     if (this.silentHold) {
       // the track is silent here and the page has its (silent) audio back, until sound comes up
-      if (m && !this.audibleAhead()) { this.setTakeover(false); return; }
+      if (m && !this.audibleAhead()) { this.setTakeover(false, 'the track is silent here'); return; }
       this.silentHold = false;
+      this.log('sound is coming up: the silent stretch is over', { at: this.currentPosition() });
     }
     if (this.takeover && this.outputStalled(now)) {
       this.stallSeenAt = 0;
@@ -451,11 +578,22 @@ export class Session {
       if (this.takeover) want = s >= this.totalSamples || this.buffers.isPlayable(Math.max(0, s), Math.max(0, s) + 1);
       else want = this.buffers.isPlayable(Math.max(0, s - SAMPLE_RATE * 0.2), Math.min(this.totalSamples, s + SAMPLE_RATE * 1.5));
     }
-    this.setTakeover(want);
+    if (want !== this.takeover) this.setTakeover(want, want ? 'audio is at hand at the playhead' : this.whyNoTakeover(m));
   }
 
-  setTakeover(on) {
+  /** (debug log) Why this session does not want the page's audio right now. */
+  whyNoTakeover(m) {
+    if (!m) return 'no position reported yet';
+    if (!this.settings.enabled) return 'switched off';
+    if (m.ad) return 'an ad is playing';
+    if (this.engine.active !== this) return 'another video has the audio output';
+    if (!this.engine.player.running) return 'the audio output is not running';
+    return this.takeover ? 'playback reached audio that is not fetched yet' : 'the audio around the playhead is not fetched yet';
+  }
+
+  setTakeover(on, why) {
     if (this.takeover === on) return;
+    this.log(on ? 'asking the page for its audio' : 'giving the page its audio back', { why, at: this.lastSync ? this.currentPosition() : undefined, pageAttached: !!this.controller });
     this.takeover = on;
     this.takeoverSentAt = Date.now();
     if (on) this.takeoverSince = this.takeoverSentAt;
@@ -481,14 +619,14 @@ export class Session {
     return !known;
   }
 
-  onDeactivated() { this.setTakeover(false); }
+  onDeactivated() { this.setTakeover(false, 'another video took the audio output'); }
 
   /** The playback thread was rebuilt or given the stores again: whatever was copied to it is gone. */
   onPlayerRestart() {
     if (this.pushedMix) this.pushedMix.fill(0);
     if (this.pushedInst) this.pushedInst.fill(0);
     this.blindReports = 0; this.clockMisses = 0;
-    this.setTakeover(false);
+    this.setTakeover(false, 'the playback thread was rebuilt or given the stores again');
   }
 
   /**
@@ -547,6 +685,14 @@ export class Session {
     this.output = info;
     this.stallSeenAt = 0;
     this.noteSnaps(info);
+    // (debug log) audio that is fetched but not processed yet is played as it is, vocals and all
+    if (info.rawMs > 0 && info.gain > 0) {
+      if (!this.rawSince) { this.rawSince = Date.now(); this.rawHeardMs = 0; this.log('playing audio that is not processed yet (the original mix, through the engine)', { at: info.mediaTime }); }
+      this.rawHeardMs += info.rawMs;
+    } else if (this.rawSince) {
+      this.log('back on processed audio', { unprocessedHeardMs: Math.round(this.rawHeardMs), at: info.mediaTime });
+      this.rawSince = 0;
+    }
     // The playback thread reports only while it plays. A report while the video is paused means a
     // pause that never reached it: it was playing on past the pause point into whatever was
     // decoded there -- snippets and fragments under a paused video. Tell it again.
@@ -607,7 +753,8 @@ export class Session {
     // replay of a finished video).
     this.silentHold = true;
     this.silentReason = null;
-    this.setTakeover(false);
+    this.log('the track itself is silent here: the page has its audio back until sound comes up', { at, fetchedPeak: stats.mixPeak, processedPeak: stats.instPeak });
+    this.setTakeover(false, 'the track is silent here');
     this.broadcastState(true);
   }
 
@@ -649,8 +796,8 @@ export class Session {
     this.silenceUntil = now + 10000;
     this.silentReason = reason;
     this.handBackKind = kind;
-    console.warn('[VocalRemover] handing audio back to the page:', reason, info || '');
-    this.setTakeover(false);
+    console.warn('[VocalRemover] handing audio back to the page:', reason, info ? { srcPeak: info.srcPeak, outPeak: info.outPeak, gain: info.gain, envelope: info.envelope, at: info.mediaTime } : '');
+    this.setTakeover(false, 'hand-back (' + kind + '): ' + reason);
     this.broadcastState(true);
   }
 
@@ -782,6 +929,17 @@ export class Session {
 
   onWorkerEvent(m) {
     this.lastJobEventAt = Date.now();
+    // (debug log) the job's life, and its progress every tenth of the way
+    if (m.type === 'progress') {
+      const tenth = m.numChunks ? Math.floor((10 * m.processedChunks) / m.numChunks) : 0;
+      if (this.progressLogged !== m.jobId + ':' + tenth) {
+        this.progressLogged = m.jobId + ':' + tenth;
+        this.log('job progress', { chunks: m.processedChunks + '/' + m.numChunks, speed: m.speed || undefined, job: m.jobId });
+      }
+    } else if (m.type === 'backend') this.log('job: the model runs on ' + (m.backend === 'webgpu' ? 'WebGPU' : 'WebAssembly'), { threads: m.threads, job: m.jobId });
+    else if (m.type === 'error') this.log('job failed', { message: m.message, job: m.jobId });
+    else if (m.type !== 'log' && m.type !== this.jobEventLogged) this.log('job: ' + m.type, { job: m.jobId, processedBlocks: this.buffers.countReady(this.buffers.instReady), blocks: this.buffers.numBlocks });
+    if (m.type !== 'progress' && m.type !== 'log') this.jobEventLogged = m.type;
     switch (m.type) {
       case 'loading': this.jobState = 'loading'; break;
       case 'backend': this.backend = m.backend === 'webgpu' ? 'WebGPU' : `WebAssembly · ${m.threads} thread${m.threads === 1 ? '' : 's'}`; this.jobState = 'running'; break;
@@ -803,6 +961,7 @@ export class Session {
     // started before the clear below took the old model's blocks for done, and the old job's chunk
     // still in flight landed in the cleared store as if it were the new model's.
     if (this.dropped) return;
+    this.log('model or quality changed: the processed audio is put away and started over', { from: prevSettings.modelId + '/' + prevSettings.quality, to: this.settings.modelId + '/' + this.settings.quality });
     this.switching = true;
     try {
       await this.engine.separator.cancelAndWait(this);
@@ -831,6 +990,11 @@ export class Session {
   }
 
   // ------------------------------------------------------------------ cache
+  /** Is this saved record this video's track? Its length may differ by a rounding (see fitSamples). */
+  sameLength(rec) {
+    return !!rec && Number.isFinite(rec.totalSamples) && Math.abs(rec.totalSamples - this.totalSamples) <= SAME_LENGTH_S * SAMPLE_RATE;
+  }
+
   async loadFromCache() {
     const cache = this.engine.cache;
     const gen = this.instGen;
@@ -839,9 +1003,12 @@ export class Session {
       if (this.dropped) return;
       // a load that arrives late (the attach went ahead without it) must not overwrite what the
       // decoder has produced in the meantime
-      if (mix && mix.totalSamples === this.totalSamples && this.decoder.decodedSamples.length === 0) {
-        this.buffers.mixL.set(new Int16Array(mix.mixL)); this.buffers.mixR.set(new Int16Array(mix.mixR));
-        this.buffers.mixReady.set(new Uint8Array(mix.mixReady));
+      const fits = this.sameLength(mix);
+      this.log('cache: fetched audio ' + (!mix ? 'not there' : !fits ? 'there, for another length: not used' : this.decoder.decodedSamples.length ? 'there, but decoding has begun: not used' : 'restored'),
+        mix && mix.totalSamples !== this.totalSamples ? { savedAsSeconds: mix.totalSamples / SAMPLE_RATE, hereSeconds: this.totalSamples / SAMPLE_RATE } : undefined);
+      if (fits && this.decoder.decodedSamples.length === 0) {
+        this.buffers.mixL.set(fitSamples(new Int16Array(mix.mixL), this.totalSamples)); this.buffers.mixR.set(fitSamples(new Int16Array(mix.mixR), this.totalSamples));
+        this.buffers.mixReady.set(fitBitmap(new Uint8Array(mix.mixReady), this.buffers.numBlocks));
         const ranges = R.fromBitmap(this.buffers.mixReady, BLOCK_SIZE, 1, this.totalSamples).map(([a, b]) => [Math.round(a), Math.round(b)]);
         this.decoder.decodedSamples = R.normalize(ranges);
         if (this.decoder.isComplete()) this.decoder.captureComplete = true;
@@ -860,11 +1027,13 @@ export class Session {
       const inst = await this.engine.cache.load(key);
       // the stores were emptied for other settings, or the session was let go, while this was
       // loading: what arrived is not theirs
-      if (gen !== this.instGen || this.dropped) return;
-      if (inst && inst.totalSamples === this.totalSamples) {
+      if (gen !== this.instGen || this.dropped) { this.log('cache: processed audio arrived for a session that had moved on: not used'); return; }
+      const fits = this.sameLength(inst);
+      if (!fits) this.log('cache: processed audio ' + (inst ? 'there, for another length: not used' : 'not there'), { model: want.modelId, quality: want.quality, savedAsSeconds: inst ? inst.totalSamples / SAMPLE_RATE : undefined });
+      if (fits) {
         // Merged block by block into what is not ready yet: a load that arrives late (the attach
         // went ahead without waiting for it) must not overwrite what a job has produced meanwhile.
-        const b = this.buffers, L = new Int16Array(inst.instL), Rr = new Int16Array(inst.instR), ready = new Uint8Array(inst.instReady);
+        const b = this.buffers, L = fitSamples(new Int16Array(inst.instL), b.totalSamples), Rr = fitSamples(new Int16Array(inst.instR), b.totalSamples), ready = fitBitmap(new Uint8Array(inst.instReady), b.numBlocks);
         let merged = 0;
         for (let blk = 0; blk < b.numBlocks; blk++) {
           if (!ready[blk] || Atomics.load(b.instReady, blk)) continue;
@@ -878,6 +1047,7 @@ export class Session {
         const cleared = this.clearInstrumental(this.findFailedRuns());
         if (cleared) console.warn('[VocalRemover] the cached instrumental had', cleared, 'blocks of empty output; they are processed again');
         this.fromCache = this.complete;
+        this.log('cache: processed audio restored', { blocksRestored: merged, emptyBlocksToRedo: cleared, complete: this.complete, blocks: b.numBlocks, model: want.modelId, quality: want.quality, savedAsSeconds: inst.totalSamples !== b.totalSamples ? inst.totalSamples / SAMPLE_RATE : undefined });
         this.engine.cache.touch(key);
         if (this.engine.active === this) this.engine.player.bind(this);
         // A job that started before this arrived (the attach did not wait for a slow cache) read
@@ -903,13 +1073,17 @@ export class Session {
     const b = this.buffers;
     // The cache has been cleared since this session was made: nothing of it is to be saved. (The
     // cache would refuse it anyway, but only after the whole track had been copied for it.)
-    if (this.engine.cache && this.engine.cache.epoch !== this.cacheEpoch) return;
+    if (this.engine.cache && this.engine.cache.epoch !== this.cacheEpoch) {
+      if (!this.staleSaveLogged) { this.staleSaveLogged = true; this.log('not saved: the cache was cleared after this session began'); }
+      return;
+    }
     if (this.dirtyMix && b.countReady(b.mixReady) > 0) {
       this.dirtyMix = false;
       const mixReady = snapshotBitmap(b.mixReady); // before the samples, as in persistInst
       const mixL = blobOf(b.mixL), mixR = blobOf(b.mixR);
       const ok = await this.engine.cache.save({ key: this.mixKey, videoId: this.videoId, kind: 'mix', title: this.title, duration: this.duration, totalSamples: this.totalSamples, sampleRate: SAMPLE_RATE, mixL, mixR, mixReady: blobOf(mixReady), bytes: this.totalSamples * 4 + b.numBlocks }, this.cacheEpoch);
       if (!ok) this.dirtyMix = true; // try again next time rather than forgetting the change
+      this.log(ok ? 'cache: fetched audio saved' : 'cache: fetched audio could not be saved', { blocks: b.countReady(b.mixReady) + '/' + b.numBlocks });
     }
     // never mid-switch (switchOutput files the old output itself), and under the key of what the
     // stores hold: saved under the new settings' key, the old model's output would pass for the new one's
@@ -917,6 +1091,7 @@ export class Session {
       this.dirtyInst = false;
       const ok = await this.persistInst(this.outputKey);
       if (!ok) this.dirtyInst = true;
+      this.log(ok ? 'cache: processed audio saved' : 'cache: processed audio could not be saved', { blocks: b.countReady(b.instReady) + '/' + b.numBlocks, as: this.outputKey.split('|').slice(2).join('/') });
     }
   }
 
@@ -941,7 +1116,8 @@ export class Session {
    */
   drop() {
     if (this.dropped) return;
-    this.setTakeover(false); // the page, if one is attached, takes its audio back
+    this.log('session let go: nothing more of it is played, processed or saved', { complete: this.complete, pageAttached: !!this.controller });
+    this.setTakeover(false, 'the session was let go'); // the page, if one is attached, takes its audio back
     this.stopPlayback();
     this.stopTimers();
     this.dropped = true;
@@ -983,7 +1159,13 @@ export class Session {
         detail = 'The audio arriving so far belongs to a different item (an ad, or a video of another length); waiting for this video\'s own audio.';
       } else if (this.embed.failed && !this.decoder.isComplete()) detail = 'Background fetch unavailable' + (this.embed.reason ? ' (' + this.embed.reason + ')' : '') + '; processing follows playback instead.';
       else if (this.embed.active && this.embed.kind === 'watch-tab' && !this.decoder.isComplete()) detail = 'Fetching the audio in a temporary background tab (it closes by itself).';
-      else if (this.embed.active && !this.embed.progress && !this.decoder.isComplete()) detail = `Starting the background fetch (${describeHelper(this.embed.kind)})…`;
+      // until its audio arrives (a sign of life from its player is not that): which attempt this is,
+      // so a wait for a way that turns out not to work here does not read as being stuck
+      else if (this.embed.active && !this.embed.delivered && !this.decoder.isComplete()) {
+        detail = this.embed.attempt > 1 && this.embed.of
+          ? `Fetching the rest of the audio in the background: attempt ${this.embed.attempt} of ${this.embed.of} (${describeHelper(this.embed.kind)})…`
+          : `Starting the background fetch (${describeHelper(this.embed.kind)})…`;
+      }
       else if (this.decoder.exhaustedFailedSeconds() > 0 && this.jobState === 'waiting') detail = `${Math.round(this.decoder.exhaustedFailedSeconds())} s could not be decoded by the browser even after retries; YouTube's own audio plays there and processing stops short of it.`;
       else if (this.decoder.failedRanges.length) detail = `${Math.round(R.total(this.decoder.failedRangesSeconds()))} s could not be decoded by the browser and stay unprocessed; they are retried a few times.`;
       else if (this.decoder.error) detail = 'Decoding hit an error and is being retried: ' + String(this.decoder.error && this.decoder.error.message || this.decoder.error);
@@ -1009,6 +1191,29 @@ export class Session {
     const now = Date.now();
     if (!force && now - (this.lastStateSent || 0) < STATE_INTERVAL_MS - 20) return;
     this.lastStateSent = now;
-    this.send({ type: 'state', state: this.snapshot() });
+    const state = this.snapshot();
+    // (debug log) what the panel says, each time it says something else (the figures aside)
+    const shown = state.phase + '|' + (state.phase === 'ready' || state.phase === 'error' ? state.message : '') + '|' + String(state.detail || '').replace(/\d+/g, '#');
+    if (shown !== this.panelLogged) {
+      this.panelLogged = shown;
+      this.log('panel: ' + state.message, { detail: state.detail || undefined, phase: state.phase, fetched: state.capturedPct, processed: state.processedPct });
+    }
+    this.send({ type: 'state', state });
+  }
+
+  /** This session in a few fields, for the head of the debug log. */
+  debugInfo() {
+    const b = this.buffers, m = this.lastSync;
+    return {
+      videoId: this.videoId, duration: this.duration, settings: this.settings,
+      pageAttached: !!this.controller, hasOutput: this.engine.active === this, dropped: this.dropped,
+      complete: this.complete, fromCache: this.fromCache,
+      fetchedBlocks: b.countReady(b.mixReady), processedBlocks: b.countReady(b.instReady), blocks: b.numBlocks,
+      job: this.jobState, backend: this.backend, speed: this.speed, error: this.error || null,
+      holdsAudio: this.takeover, pageSilent: this.pageTakeover, volume: this.volume, muted: this.muted,
+      playing: !!(m && m.playing), position: m ? Math.round(this.currentPosition() * 100) / 100 : null,
+      silentHold: this.silentHold, handBack: this.silentReason || null,
+      copiesToPlaybackThread: this.pushMode, clockMovesLastMinute: this.snapTimes.length,
+    };
   }
 }

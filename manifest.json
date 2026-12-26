@@ -46,6 +46,7 @@
         "src/shared/ranges.js",
         "src/shared/gate.js",
         "src/shared/echo.js",
+        "src/shared/log.js",
         "src/shared/base64.js",
         "src/content/ui.js",
         "src/content/content.js"

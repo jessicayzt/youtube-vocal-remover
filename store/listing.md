@@ -4,7 +4,19 @@ Everything the developer dashboard asks for, ready to paste. The package itself 
 `zip -r -X dist/youtube-vocal-remover-<version>.zip manifest.json offscreen.html popup.html popup.js icons models src vendor THIRD_PARTY_NOTICES.md -x '*.DS_Store'`
 from the repository root (the store requires `manifest.json` at the root of the ZIP; limit 2 GB).
 
-## Steps
+## Updating the published item
+
+The item is in the store already. For a new version:
+
+1. Build the package with the command above, from a clean checkout of the commit being released.
+   The `version` in `manifest.json` has to be higher than the published one.
+2. Developer dashboard, the item, **Package**, **Upload new package**: the ZIP.
+3. **Privacy practices**: 0.1.5 asks for the same permissions as the published 0.1.4, so nothing
+   new is asked for. The `storage` justification below was reworded in 0.1.5 (the old text said
+   that nothing but the settings is stored); paste it over the old one.
+4. **Submit for review.** The published version stays up until the new one has been approved.
+
+## First submission
 
 1. Register at https://chrome.google.com/webstore/devconsole with the Google account that should
    own the listing. There is a one-time developer registration fee (US$5 at the time of writing).
@@ -73,7 +85,11 @@ from the repository root (the store requires `manifest.json` at the root of the 
 **Permission justifications**
 
 - `storage`: stores the extension's own settings (on/off switch, vocals level, transpose, model,
-  quality) in `chrome.storage.local`. Nothing else is stored there.
+  quality) in `chrome.storage.local`, with two notes of its own: that a one-time repair of the
+  player's saved quality preference has run, and which of its ways of fetching a video's audio in
+  the background last worked on this computer (a short tag, not the video's id, and no history).
+  While a temporary background tab of the extension's is open, its tab id is kept in
+  `chrome.storage.session` so that the tab can be closed again.
 - `offscreen`: hosts the audio engine: the on-device separation model (ONNX Runtime Web on
   WebAssembly or WebGPU), audio decoding, and Web Audio playback of the processed audio.
   A service worker cannot use Web Audio or WebGPU, and the engine has to outlive individual page
@@ -106,6 +122,6 @@ lending purposes.
 - The hidden helper player. The justification above explains it; if asked, the point is that it
   is the same YouTube player fetching the same video, only muted and off-screen, so the whole
   track can be processed before the user reaches it.
-- Package size (about 118 MB compressed): two bundled models, no remote download, no remote code.
+- Package size (about 124 MB compressed): two bundled models, no remote download, no remote code.
 - Third-party components and their licenses are listed in `THIRD_PARTY_NOTICES.md`, which is in
   the package.

@@ -1,6 +1,8 @@
 // Schedules separation jobs on the worker, one at a time, the playing session first; watches
 // for wedged or failed jobs and replaces the worker. Its own module so the Node tests can drive
 // it with a fake worker.
+import { dlog } from './dlog.js';
+
 const defaultCreateWorker = () => new Worker(chrome.runtime.getURL('src/offscreen/separator-worker.js'), { type: 'module' });
 
 // A separation job that reports nothing for this long is wedged (a hung GPU submission, a
@@ -68,7 +70,10 @@ export class SeparatorClient {
     if (this.engine.active === session) {
       // what is playing goes first, even if another video's job is under way (its 'cancelled' re-queues it)
       this.queue.unshift(session);
-      if (this.current) { this.worker.postMessage({ type: 'cancel', jobId: this.current.jobId }); return; }
+      if (this.current) {
+        dlog('sep', 'the video being listened to goes first: the job under way is asked to stop', { running: this.current.videoId }, session.videoId);
+        this.worker.postMessage({ type: 'cancel', jobId: this.current.jobId }); return;
+      }
     } else this.queue.push(session);
     this.schedule();
   }
@@ -130,7 +135,13 @@ export class SeparatorClient {
 
   /** The session holding the audio output started or stopped playing: a job running for another video is told. */
   listening() {
-    if (this.current) this.worker.postMessage({ type: 'yield', jobId: this.current.jobId, on: this.shouldYield(this.current) });
+    if (!this.current) return;
+    const on = this.shouldYield(this.current);
+    if (this.yieldLogged !== this.current.jobId + ':' + on) {
+      this.yieldLogged = this.current.jobId + ':' + on;
+      dlog('sep', on ? 'another video is being listened to: this job goes easy' : 'nothing else is being listened to: this job runs at full speed', { job: this.current.jobId }, this.current.videoId);
+    }
+    this.worker.postMessage({ type: 'yield', jobId: this.current.jobId, on });
   }
   mixProgress(session) { if (this.current === session) this.worker.postMessage({ type: 'mix-progress', jobId: session.jobId }); }
 
@@ -145,7 +156,9 @@ export class SeparatorClient {
     next.progressMark = null; // set by this job's first report
     this.lastEventAt = Date.now();
     this.startChunks = null; this.advanced = false; this.probing = false;
-    this.worker.postMessage({ type: 'start', jobId: next.jobId, ...next.jobParams(), yield: this.shouldYield(next) });
+    const params = next.jobParams();
+    dlog('sep', 'job started', { job: next.jobId, model: params.modelId, overlap: params.overlap, twoPasses: params.denoise, forcedWebAssembly: this.forceWasm || undefined, givesWay: this.shouldYield(next), stillQueued: this.queue.length }, next.videoId);
+    this.worker.postMessage({ type: 'start', jobId: next.jobId, ...params, yield: this.shouldYield(next) });
   }
 
   onMessage(m) {
@@ -153,7 +166,7 @@ export class SeparatorClient {
     const session = this.current && this.current.jobId === m.jobId ? this.current : null;
     if (!session) return;
     this.lastEventAt = Date.now();
-    if (m.type === 'probing') { this.probing = true; return; } // the backend's self-check has begun (see watchdog)
+    if (m.type === 'probing') { this.probing = true; dlog('sep', 'the model is being tried out on this backend (its first run, which also compiles it)', { job: m.jobId }, session.videoId); return; } // the backend's self-check has begun (see watchdog)
     if (m.type === 'backend') this.probing = false;
     if (m.type === 'progress' && session.jobErrors && m.processedChunks >= (session.errorChunks || 0) + 3) {
       // working again: an error long ago must not count towards giving up for good
@@ -199,6 +212,7 @@ export class SeparatorClient {
       // tries on jobs that had finished properly, and a later one that ended with holes was then
       // never scheduled again.
       const incomplete = m.type === 'done' && session.needsProcessing;
+      if (incomplete) dlog('sep', 'the job ended with blocks still to do: queued again', { job: m.jobId, timesInARow: (session.incompleteDones || 0) + 1 }, session.videoId);
       if (m.type === 'done' && !incomplete) session.incompleteDones = 0;
       const again = m.type === 'cancelled' || (incomplete && (session.incompleteDones = (session.incompleteDones || 0) + 1) <= 3);
       if (again && session.needsProcessing && !this.queue.includes(session)) {
